@@ -28,7 +28,7 @@ use crate::scan::{self, Report, ScanOptions, WorktreeItem};
 use crate::size::{self, human, Totals};
 use crate::sys;
 use crate::util::{self, table};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -100,6 +100,58 @@ impl Plan {
             .rev()
             .collect()
     }
+    /// Items selected by their one-based plan numbers, paired with their original indices.
+    pub fn selected_items<'a>(
+        &'a self,
+        numbers: Option<&'a HashSet<usize>>,
+    ) -> impl Iterator<Item = (usize, &'a PlanItem)> + 'a {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| numbers.is_none_or(|set| set.contains(&(index + 1))))
+    }
+
+    /// Moving a selected directory must not carry an excluded item with it.
+    pub fn validate_selection(&self, numbers: Option<&HashSet<usize>>) -> Result<(), String> {
+        let Some(numbers) = numbers else {
+            return Ok(());
+        };
+        if let Some(n) = numbers.iter().find(|n| !(1..=self.items.len()).contains(n)) {
+            return Err(format!(
+                "unknown item number {n}: the plan contains {} item(s)",
+                self.items.len()
+            ));
+        }
+        if numbers.is_empty() || numbers.len() == self.items.len() {
+            return Ok(());
+        }
+        let path_key = |path: &Path| {
+            let path = paths::canon(path);
+            #[cfg(windows)]
+            let path = paths::plain(&path);
+            if cfg!(any(windows, target_os = "macos")) {
+                if let Some(text) = path.to_str() {
+                    return PathBuf::from(text.to_lowercase());
+                }
+            }
+            path
+        };
+        let selected: HashMap<PathBuf, usize> = self
+            .selected_items(Some(numbers))
+            .map(|(index, item)| (path_key(&item.path), index + 1))
+            .collect();
+        for (index, item) in self.items.iter().enumerate() {
+            let number = index + 1;
+            if !numbers.contains(&number) {
+                let path = path_key(&item.path);
+                if let Some(parent) = path.ancestors().find_map(|p| selected.get(p)) {
+                    return Err(format!("selecting item {parent} would also move excluded item {number} ({}); include both or leave the parent out", display(&item.path)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn total(&self) -> u64 {
         self.items.iter().map(|i| i.bytes).sum()
     }
@@ -527,8 +579,10 @@ pub fn plan_to_json(p: &Plan) -> Value {
     let items = p
         .items
         .iter()
-        .map(|i| {
+        .enumerate()
+        .map(|(idx, i)| {
             Value::obj(vec![
+                ("number", (idx + 1).into()),
                 ("kind", i.kind.as_str().into()),
                 ("path", display(&i.path).into()),
                 ("repo", i.repo.as_ref().map(|r| display(r)).into()),
@@ -798,8 +852,10 @@ pub fn render_plan(p: &Plan, path: Option<&Path>) -> String {
         let rows: Vec<Vec<String>> = p
             .items
             .iter()
-            .map(|i| {
+            .enumerate()
+            .map(|(idx, i)| {
                 vec![
+                    (idx + 1).to_string(),
                     human(i.bytes),
                     i.label.clone(),
                     i.reason.clone(),
@@ -808,9 +864,9 @@ pub fn render_plan(p: &Plan, path: Option<&Path>) -> String {
             })
             .collect();
         out.push_str(&table(
-            &["Frees", "What", "Why it is safe", "Path"],
+            &["#", "Frees", "What", "Why it is safe", "Path"],
             &rows,
-            &[0],
+            &[0, 1],
         ));
     }
     if !p.skipped.is_empty() {
@@ -857,6 +913,10 @@ pub fn render_plan(p: &Plan, path: Option<&Path>) -> String {
             "\nTo apply, a human runs in a terminal:\n  agentdisk apply {}\nand types the code {} to confirm.\nItems go to quarantine first; `agentdisk restore {}` brings them back.\n",
             p.id,
             p.code(),
+            p.id
+        ));
+        out.push_str(&format!(
+            "To move selected items, use `agentdisk apply {} --only 1` with the numbers you want.\n",
             p.id
         ));
     }
@@ -1005,6 +1065,20 @@ pub struct ApplyOutcome {
 
 /// Move every still-safe item into quarantine. With `dry_run`, only re-check.
 pub fn apply(plan: &Plan, dry_run: bool) -> ApplyOutcome {
+    apply_items(plan, None, dry_run)
+}
+
+/// Re-check and apply only the specified one-based plan numbers. None selects all items.
+pub fn apply_selected(
+    plan: &Plan,
+    numbers: Option<&HashSet<usize>>,
+    dry_run: bool,
+) -> Result<ApplyOutcome, String> {
+    plan.validate_selection(numbers)?;
+    Ok(apply_items(plan, numbers, dry_run))
+}
+
+fn apply_items(plan: &Plan, numbers: Option<&HashSet<usize>>, dry_run: bool) -> ApplyOutcome {
     let procs = sys::process_names();
     let (adapters, _) = scan::load_adapters(&config::load().adapters);
     let threads = size::default_threads();
@@ -1012,7 +1086,7 @@ pub fn apply(plan: &Plan, dry_run: bool) -> ApplyOutcome {
     let mut journal = read_journal(&plan.id);
     let qroot = quarantine_dir().join(&plan.id);
 
-    for (idx, item) in plan.items.iter().enumerate() {
+    for (idx, item) in plan.selected_items(numbers) {
         if journal
             .iter()
             .any(|j| j.original == item.path && j.state == "quarantined")
@@ -1528,6 +1602,84 @@ class = "regenerable"
         assert!(err.contains("in use by sleep"), "{err}");
         drop(child);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn selection_compares_canonical_path_components() {
+        let root = paths::canon(&crate::testutil::temp_dir("selection-paths"));
+        let parent = root.join("Parent");
+        let child = parent.join("child");
+        let sibling = root.join("Parent-old");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let mut plan = make_plan(&Report::default(), &PlanOptions::default());
+        plan.items = vec![
+            cache_item(&parent),
+            cache_item(&child),
+            cache_item(&sibling),
+        ];
+        assert!(plan
+            .validate_selection(Some(&HashSet::from([1, 2])))
+            .is_ok());
+        assert!(plan.validate_selection(Some(&HashSet::from([2]))).is_ok());
+        let only_parent = HashSet::from([1]);
+        assert!(apply_selected(&plan, Some(&only_parent), true).is_err());
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            plan.items[0].path = root.join("PARENT");
+            assert!(plan.validate_selection(Some(&only_parent)).is_err());
+            plan.items[0].path = parent.clone();
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("alias");
+            std::os::unix::fs::symlink(&parent, &link).unwrap();
+            plan.items[1].path = link.join("child");
+            assert!(plan.validate_selection(Some(&only_parent)).is_err());
+
+            let selected = root.join("demo/node_modules");
+            let separate = root.join(r"demo\node_modules").join("other/node_modules");
+            fs::create_dir_all(&selected).unwrap();
+            fs::create_dir_all(&separate).unwrap();
+            plan.items = vec![cache_item(&selected), cache_item(&separate)];
+            assert!(plan.validate_selection(Some(&only_parent)).is_ok());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_dry_runs_keep_the_original_quarantine_names() {
+        let root = crate::testutil::temp_dir("select-items");
+        let mut plan = make_plan(&Report::default(), &PlanOptions::default());
+        for name in ["one", "two"] {
+            let path = root.join(name).join("node_modules");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.parent().unwrap().join("package.json"), "{}").unwrap();
+            let mut item = cache_item(&path);
+            item.kind = ItemKind::Build;
+            plan.items.push(item);
+        }
+        let json = plan_to_json(&plan);
+        for (idx, item) in json
+            .get("items")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                item.get("number").and_then(Value::as_u64),
+                Some((idx + 1) as u64)
+            );
+        }
+        for (number, name) in [(2, "001-node_modules"), (1, "000-node_modules")] {
+            let outcome = apply_selected(&plan, Some(&HashSet::from([number])), true).unwrap();
+            assert_eq!(outcome.moved.len(), 1, "{:?}", outcome.skipped);
+            assert_eq!(outcome.moved[0].quarantine.file_name().unwrap(), name);
+            assert!(outcome.moved[0].original.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

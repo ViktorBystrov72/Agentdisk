@@ -27,7 +27,7 @@ If the MCP tools are missing, use the CLI. If the CLI is missing, tell the user 
 2. When the user asks about one folder ("can I delete this?"), call `agentdisk_explain` and give its verdict and reason.
 3. When the user asks about space, run a scan with their projects folder and summarise the **three biggest** items in plain words. Mention "reclaimable", not "on disk": hardlinked files (pnpm, uv) free nothing when deleted.
 4. Prefer advice over deletion: shared stores (pnpm, uv) and the agents' own settings often save more and break nothing.
-5. For cleanup, call `agentdisk_plan` and show the user the `agentdisk apply <id>` command and that items go to quarantine first (`agentdisk restore <id>` undoes it). Do not run `apply`, `purge` or `compact` yourself, even through a shell: they are for the user, and they refuse non-interactive use anyway.
+5. For cleanup, call `agentdisk_plan` and show the user the `agentdisk apply <id>` command and that items go to quarantine first (`agentdisk restore <id>` undoes it). The user can select numbered items with `--only 1,3` or leave items out with `--skip 2`. Do not run `apply`, `purge` or `compact` yourself, even through a shell: they are for the user, and they refuse non-interactive use anyway.
 6. Never delete agent transcripts, checkpoints, memories or settings by hand. They are the user's history.
 
 ## Reading the output
