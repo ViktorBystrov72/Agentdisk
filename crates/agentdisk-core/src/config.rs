@@ -91,6 +91,10 @@ fn path_names(path: &Path) -> io::Result<PathNames> {
         let mut next = None;
         while let Some(component) = parts.next() {
             prefix.push(component.as_os_str());
+            // A Windows drive or UNC prefix alone is not a directory entry.
+            if !matches!(component, std::path::Component::Normal(_)) {
+                continue;
+            }
             if fs::symlink_metadata(&prefix)?.is_symlink() {
                 let target = fs::read_link(&prefix)?;
                 prefix.pop();

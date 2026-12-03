@@ -583,7 +583,8 @@ fn configured_keep_applies_to_new_and_saved_plans() {
         .as_str()
         .unwrap();
     assert!(
-        reason.starts_with("listed under keep in config.toml (") && reason.contains("node_modules")
+        reason.starts_with("listed under keep in config.toml (") && reason.contains("node_modules"),
+        "{reason}"
     );
     let (code, out, err) = run(&h, &["apply", id, "--dry-run"]);
     assert_eq!(code, 0, "{err}");
