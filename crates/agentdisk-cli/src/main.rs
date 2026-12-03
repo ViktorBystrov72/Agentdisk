@@ -482,29 +482,45 @@ fn cmd_apply(rest: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn cmd_restore(rest: &[String]) -> Result<ExitCode, CliError> {
-    let a = parse(rest, &[], &[])?;
+    let a = parse(rest, &[], &["dry-run", "json"])?;
     if a.has("help") || a.pos.is_empty() {
-        outln!("agentdisk restore <plan-id>\n\nMoves a plan's quarantined items back to where they were.")?;
+        outln!("agentdisk restore <plan-id> [--dry-run] [--json]\n\nMoves a plan's quarantined items back to where they were.\n--dry-run checks the current paths and permissions without moving files or updating the journal.\nA later filesystem change or I/O failure can still prevent a restore.\n--json prints per-item outcomes and counts.")?;
         return Ok(if a.pos.is_empty() && !a.has("help") {
             ExitCode::from(2)
         } else {
             ExitCode::SUCCESS
         });
     }
-    cleanup::check_plan_id(&a.pos[0])?;
-    let (done, problems) = cleanup::restore(&a.pos[0]);
-    outln!("Restored {} item(s).", done.len())?;
-    for d in &done {
-        outln!("  {}", display(&d.original))?;
-    }
-    for p in &problems {
-        eprintln!("  problem: {p}");
-    }
-    Ok(if problems.is_empty() {
-        ExitCode::SUCCESS
+    let id = &a.pos[0];
+    cleanup::check_plan_id(id)?;
+    let dry_run = a.has("dry-run");
+    let report = cleanup::restore_report(id, dry_run);
+    if a.has("json") {
+        outln!("{}", report.to_json().pretty())?;
+    } else if dry_run {
+        outln!("Would restore {} item(s).", report.ready_count())?;
+        for item in &report.items {
+            let original = display(&item.entry.original);
+            if let Some(why) = &item.reason {
+                outln!("  skip {original}: {why}")?;
+            } else {
+                outln!("  restore {original}")?;
+            }
+        }
+        if let Some(err) = &report.error {
+            eprintln!("  problem: {err}");
+        }
     } else {
-        ExitCode::from(1)
-    })
+        outln!("Restored {} item(s).", report.ready_count())?;
+        for item in report.items.iter().filter(|i| i.reason.is_none()) {
+            outln!("  {}", display(&item.entry.original))?;
+        }
+        for why in report.problems() {
+            eprintln!("  problem: {why}");
+        }
+    }
+    let failed = report.problems().next().is_some();
+    Ok(ExitCode::from(failed as u8))
 }
 
 fn cmd_purge(rest: &[String]) -> Result<ExitCode, CliError> {
