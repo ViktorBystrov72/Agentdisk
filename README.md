@@ -64,7 +64,7 @@ On Windows you can run `.\scripts\install.ps1` instead. Check it works: `agentdi
 
 | Command | What it does | Changes disk? |
 |---|---|---|
-| `scan [-p dir]` | Agent and tool data, worktrees, build folders | No |
+| `scan [-p dir] [--compare file]` | Agent and tool data, worktrees, build folders, and changes since a saved scan | No |
 | `explain <dir>` | What a folder is, who made it, may it be cleaned, and why | No |
 | `size <dir>` | Size, size on disk, freed if deleted | No |
 | `advise [-p dir]` | Shared stores (pnpm, uv), duplicates, caches, Docker/WSL disks, agent settings | No |
@@ -81,6 +81,23 @@ On Windows you can run `.\scripts\install.ps1` instead. Check it works: `agentdi
 Every read command has `--json`. Save your projects folder once with `agentdisk config --init`.
 The fast `check` also uses configured adapter folders and the `min_free_gb` and
 `max_worktrees` warning limits (both default to 20). Its CLI flags override those limits.
+
+## See what grew
+
+Save a snapshot, then compare a later scan of the same folders:
+
+```sh
+agentdisk scan -p ./projects --json > last.json
+agentdisk scan -p ./projects --compare last.json
+```
+
+With Windows PowerShell 5.1, save the snapshot as UTF-8:
+
+```powershell
+agentdisk scan -p .\projects --json | Out-File last.json -Encoding utf8
+```
+
+The comparison shows changes in free space and summary totals, plus the ten largest item changes by allocated size. Add `--json` for a `changes` object and a snapshot with exact integer byte counts that you can use for the next comparison. In earlier snapshots, the JSON writer could round counts of 8 PiB or more. When the original count is ambiguous, its delta is reported as unknown and the affected items are listed separately from the ranking, with their paths and any known additions or removals.
 
 ## What is safe to clean
 

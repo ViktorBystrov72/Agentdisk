@@ -422,6 +422,20 @@ mod tests {
     }
 
     #[test]
+    fn days_accept_u64_max_and_reject_larger_numeric_values() {
+        for name in ["worktree_days", "build_days"] {
+            let args = |n: &str| crate::json::parse(&format!(r#"{{"{name}":{n}}}"#)).unwrap();
+            assert_eq!(
+                days_arg(&args("18446744073709551615"), name, 0).unwrap(),
+                u64::MAX
+            );
+            for n in ["18446744073709551616", "1e40"] {
+                assert!(days_arg(&args(n), name, 0).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn initialize_and_list() {
         let init = json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#).unwrap();
         let r = handle(&init).unwrap();

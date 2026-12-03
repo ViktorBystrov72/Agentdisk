@@ -578,9 +578,20 @@ pub fn plan_to_json(p: &Plan) -> Value {
     ])
 }
 
+// Plans and journals saved their unsigned fields through an f64. Use the same
+// conversion when reading them, including the legacy spelling just above u64::MAX.
+fn saved_u64(value: &Value) -> Option<u64> {
+    if let Value::Int(n) = value {
+        if *n > i128::from(u64::MAX) {
+            return (n.to_string() == Value::from(u64::MAX).to_string()).then_some(u64::MAX);
+        }
+    }
+    value.as_u64().map(|n| (n as f64) as u64)
+}
+
 fn plan_from_json(v: &Value) -> Result<Plan, String> {
     let s = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
-    let n = |o: &Value, k: &str| o.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let n = |o: &Value, k: &str| o.get(k).and_then(saved_u64).unwrap_or(0);
     let mut items = Vec::new();
     for i in v.get("items").and_then(Value::as_arr).unwrap_or(&[]) {
         items.push(PlanItem {
@@ -921,8 +932,8 @@ pub fn read_journal(plan_id: &str) -> Vec<JournalEntry> {
                 quarantine: PathBuf::from(s("quarantine")?),
                 kind: ItemKind::parse(&s("kind")?)?,
                 repo: s("repo").map(PathBuf::from),
-                bytes: e.get("bytes").and_then(Value::as_u64).unwrap_or(0),
-                moved_at: e.get("moved_at").and_then(Value::as_u64).unwrap_or(0),
+                bytes: e.get("bytes").and_then(saved_u64).unwrap_or(0),
+                moved_at: e.get("moved_at").and_then(saved_u64).unwrap_or(0),
                 state: s("state").unwrap_or_else(|| "quarantined".into()),
             })
         })

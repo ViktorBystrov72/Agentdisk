@@ -11,6 +11,7 @@ pub mod advise;
 pub mod check;
 pub mod cleanup;
 pub mod compact;
+pub mod compare;
 pub mod config;
 pub mod explain;
 pub mod git;
