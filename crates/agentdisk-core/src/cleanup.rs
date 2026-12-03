@@ -360,6 +360,7 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
     let mut skipped = Vec::new();
     let mut hints = Vec::new();
     let mut planned_wt: Vec<String> = Vec::new();
+    let kept = config::load().keep_paths();
 
     if opts.worktrees {
         for w in &report.worktrees {
@@ -368,7 +369,10 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
                 w.agent,
                 w.branch.as_deref().unwrap_or("(detached)")
             );
-            match check_worktree(w, now, opts.worktree_days) {
+            match kept
+                .check(&w.path)
+                .and_then(|()| check_worktree(w, now, opts.worktree_days))
+            {
                 Ok(reason) => {
                     planned_wt.push(paths::slashed(&w.path));
                     items.push(PlanItem {
@@ -406,13 +410,15 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
                 continue; // removed together with its worktree
             }
             let label = format!("{} ({})", e.rule.dir, e.rule.ecosystem);
-            match check_build(
-                &e.path,
-                e.totals.idle_days(now),
-                e.totals.reclaimable_bytes,
-                opts.build_days,
-                &procs,
-            ) {
+            match kept.check(&e.path).and_then(|()| {
+                check_build(
+                    &e.path,
+                    e.totals.idle_days(now),
+                    e.totals.reclaimable_bytes,
+                    opts.build_days,
+                    &procs,
+                )
+            }) {
                 Ok(reason) => items.push(PlanItem {
                     kind: ItemKind::Build,
                     path: e.path.clone(),
@@ -446,15 +452,19 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
             let label = format!("{} {}", a.agent, a.what);
             let adapter = report.adapters.iter().find(|x| x.id == a.adapter);
             let running = adapter.is_some_and(|ad| agent_running(ad, &procs));
-            let reason = agent_cache_eligibility(
-                &a.totals,
-                now,
-                opts.worktree_days,
-                &a.agent,
-                running,
-                None,
-            )
-            .map(|idle| format!("regenerable {}, idle {}", a.what, util::age(Some(idle))));
+            let reason = kept
+                .check(&a.path)
+                .and_then(|()| {
+                    agent_cache_eligibility(
+                        &a.totals,
+                        now,
+                        opts.worktree_days,
+                        &a.agent,
+                        running,
+                        None,
+                    )
+                })
+                .map(|idle| format!("regenerable {}, idle {}", a.what, util::age(Some(idle))));
             match reason {
                 Ok(reason) => items.push(PlanItem {
                     kind: ItemKind::AgentCache,
@@ -1006,7 +1016,9 @@ pub struct ApplyOutcome {
 /// Move every still-safe item into quarantine. With `dry_run`, only re-check.
 pub fn apply(plan: &Plan, dry_run: bool) -> ApplyOutcome {
     let procs = sys::process_names();
-    let (adapters, _) = scan::load_adapters(&config::load().adapters);
+    let cfg = config::load();
+    let kept = cfg.keep_paths();
+    let (adapters, _) = scan::load_adapters(&cfg.adapters);
     let threads = size::default_threads();
     let mut out = ApplyOutcome::default();
     let mut journal = read_journal(&plan.id);
@@ -1021,7 +1033,10 @@ pub fn apply(plan: &Plan, dry_run: bool) -> ApplyOutcome {
                 .push((item.path.clone(), "already in quarantine".into()));
             continue;
         }
-        if let Err(e) = recheck(item, &procs, &adapters, threads) {
+        if let Err(e) = kept
+            .check(&item.path)
+            .and_then(|()| recheck(item, &procs, &adapters, threads))
+        {
             out.skipped.push((item.path.clone(), e));
             continue;
         }
