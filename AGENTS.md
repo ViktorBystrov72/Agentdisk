@@ -11,6 +11,7 @@ agentdisk reports disk space used by AI coding agents and dev projects, and make
 - `agentdisk advise -p <dir>` — ways to need less space (pnpm/uv, duplicates, caches, agent settings).
 - `agentdisk plan -p <dir>` — saves a cleanup plan. Moves nothing.
 - `agentdisk plans [--json]` — read-only list of saved plans: id, size and whether each was applied.
+  (`plans --prune` is not read-only: it deletes plan files, so leave it to the user.)
 - MCP: `agentdisk mcp` (stdio) offers the same read-only tools plus `agentdisk_plan`.
 
 ## Rules

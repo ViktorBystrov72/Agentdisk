@@ -70,7 +70,7 @@ LOOK (read-only):
     advise      Ways to need less space (shared stores, duplicates, caches)
     check       Fast check of free space and agent worktrees (for hooks)
     adapters    List the agents agentdisk knows and where they keep data
-    plans       List saved cleanup plans and whether they were applied
+    plans       List saved cleanup plans (--prune removes the ones nobody needs)
     quarantine  Show what earlier cleanups moved aside
 
 CLEAN UP (always reversible first):
@@ -406,19 +406,56 @@ fn cmd_plan(rest: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn cmd_plans(rest: &[String]) -> Result<ExitCode, CliError> {
-    let a = parse(rest, &[], &["json"])?;
+    let a = parse(rest, &["older-than"], &["json", "prune", "dry-run"])?;
     if a.has("help") {
-        outln!("agentdisk plans [--json]\n\nRead-only. Lists the saved cleanup plans, newest first, with what each\nwould free and whether it was applied.")?;
+        outln!("agentdisk plans [--json]\nagentdisk plans --prune [--older-than DAYS (default 30)] [--dry-run]\n\nWithout --prune it is read-only: it lists the saved cleanup plans, newest first,\nwith what each would free and whether it was applied.\n\n--prune removes the saved plan files that are no longer useful: empty, restored\nand purged plans, and plans never applied that are older than --older-than days.\nIt never removes an applied plan (restore and purge --plan need its id), an\nunreadable file, the quarantine or anything outside the plans folder.\n--dry-run lists what would be removed and removes nothing.")?;
         return Ok(ExitCode::SUCCESS);
     }
     no_positionals(&a, None)?;
-    let list = cleanup::list_plans();
-    if a.has("json") {
-        outln!("{}", cleanup::plans_to_json(&list).pretty())?;
-    } else {
-        out!("{}", cleanup::render_plans(&list))?;
+    if !a.has("prune") {
+        for flag in ["older-than", "dry-run"] {
+            if a.has(flag) {
+                return Err(format!("--{flag} only works with --prune").into());
+            }
+        }
+        let list = cleanup::list_plans();
+        if a.has("json") {
+            outln!("{}", cleanup::plans_to_json(&list).pretty())?;
+        } else {
+            out!("{}", cleanup::render_plans(&list))?;
+        }
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(ExitCode::SUCCESS)
+    if a.has("json") {
+        return Err("--json does not work with --prune".to_string().into());
+    }
+    let days = a.num("older-than")?.unwrap_or(30);
+    let dry = a.has("dry-run");
+    let report = cleanup::prune_plans(days, dry);
+    let verb = if dry { "Would remove" } else { "Removed" };
+    for p in &report.removed {
+        outln!("{verb} plan {} ({})", p.id, p.state)?;
+    }
+    for (id, why) in &report.kept {
+        outln!("Kept plan file {id}: {why}")?;
+    }
+    for (id, why) in &report.failed {
+        outln!("Could not remove plan {id}: {why}")?;
+    }
+    let kept = report.kept.len() + report.kept_count;
+    if report.removed.is_empty() && report.failed.is_empty() {
+        outln!("No saved plans to prune ({kept} kept).")?;
+    } else {
+        outln!(
+            "{verb} {} plan file(s), kept {kept}. Quarantine and journals were not touched.",
+            report.removed.len()
+        )?;
+    }
+    Ok(if report.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_apply(rest: &[String]) -> Result<ExitCode, CliError> {

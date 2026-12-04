@@ -701,6 +701,268 @@ fn plans_lists_saved_plans_newest_first() {
     fs::remove_dir_all(&h).unwrap();
 }
 
+#[test]
+fn plans_prune_keeps_a_plan_whose_apply_stopped_before_the_journal() {
+    let h = tmp("plans-prune-nojournal");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    let projects = h.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    // Three plans from long ago, never journalled, each with one item.
+    let plan = |id: &str, name: &str| {
+        let path = projects.join(name).to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            dir.join(format!("{id}.json")),
+            format!(
+                r#"{{"id":"{id}","created":86400,"items":[{{"kind":"build-folder","path":"{path}","bytes":2048}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    plan("20260101-000001", "a");
+    plan("20260101-000002", "b");
+    plan("20260101-000003", "c");
+    // 000001: the item was moved into quarantine, then the journal write never happened.
+    let q1 = h.join("agentdisk/quarantine/20260101-000001");
+    fs::create_dir_all(q1.join("000-a")).unwrap();
+    // 000002: same, on another volume (the fallback folder next to the item).
+    let side = projects.join(".agentdisk-quarantine");
+    fs::create_dir_all(side.join("20260101-000002-000-b")).unwrap();
+    // 000003: nothing was moved.
+
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Removed plan 20260101-000003 (not applied)"),
+        "{out}"
+    );
+    assert!(!out.contains("Removed plan 20260101-000001"), "{out}");
+    assert!(!out.contains("Removed plan 20260101-000002"), "{out}");
+    assert!(dir.join("20260101-000001.json").exists());
+    assert!(dir.join("20260101-000002.json").exists());
+    assert!(!dir.join("20260101-000003.json").exists());
+    fs::remove_dir_all(&h).unwrap();
+}
+
+#[test]
+fn plans_prune_keeps_a_restored_plan_whose_reapply_moved_an_item_before_the_journal() {
+    let h = tmp("plans-prune-reapply");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    let projects = h.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let plan = |id: &str| {
+        let a = projects.join("a").to_string_lossy().replace('\\', "\\\\");
+        let b = projects.join("b").to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            dir.join(format!("{id}.json")),
+            format!(
+                r#"{{"id":"{id}","created":86400,"items":[{{"kind":"build-folder","path":"{a}","bytes":2048}},{{"kind":"build-folder","path":"{b}","bytes":2048}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    // Both plans were applied and restored (journal: restored, entry gone), then applied
+    // again: item b was moved, but the journal write never happened.
+    for id in ["20260101-000001", "20260101-000002"] {
+        plan(id);
+        let q = h.join("agentdisk/quarantine").join(id);
+        write_journal_state(
+            &q,
+            &[(&projects.join("a"), &q.join("000-a"))],
+            0,
+            "restored",
+        );
+    }
+    let q1 = h.join("agentdisk/quarantine/20260101-000001");
+    fs::create_dir_all(q1.join("001-b")).unwrap();
+    // The same, on another volume: the fallback folder next to the item.
+    let side = projects.join(".agentdisk-quarantine");
+    fs::create_dir_all(side.join("20260101-000002-001-b")).unwrap();
+
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("Removed plan"), "{out}");
+    assert!(dir.join("20260101-000001.json").exists(), "{out}");
+    assert!(dir.join("20260101-000002.json").exists(), "{out}");
+
+    // Once the leftovers are gone the restored plans are unused again.
+    fs::remove_dir_all(q1.join("001-b")).unwrap();
+    fs::remove_dir_all(&side).unwrap();
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Removed plan 20260101-000001"), "{out}");
+    assert!(out.contains("Removed plan 20260101-000002"), "{out}");
+    fs::remove_dir_all(&h).unwrap();
+}
+
+#[test]
+fn plans_prune_removes_only_plans_nobody_needs() {
+    let h = tmp("plans-prune");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let item = r#"{"kind":"build-folder","path":"x","bytes":2048}"#;
+    let plan = |id: &str, created: u64, items: &str| {
+        fs::write(
+            dir.join(format!("{id}.json")),
+            format!(r#"{{"id":"{id}","created":{created},"items":[{items}]}}"#),
+        )
+        .unwrap();
+    };
+    let quarantine = |id: &str| h.join("agentdisk/quarantine").join(id);
+    let x = h.join("x");
+
+    plan("20260101-000001", now, "");
+    plan("20260101-000002", now, item);
+    write_journal_state(
+        &quarantine("20260101-000002"),
+        &[(&x, &quarantine("20260101-000002").join("000-x"))],
+        0,
+        "restored",
+    );
+    plan("20260101-000003", now, item);
+    write_journal_state(
+        &quarantine("20260101-000003"),
+        &[(&x, &quarantine("20260101-000003").join("000-x"))],
+        0,
+        "purged",
+    );
+    plan("20260101-000004", 86_400, item); // never applied, long ago
+    plan("20260101-000005", now, item); // never applied, today
+    plan("20260101-000006", now, item);
+    write_journal(
+        &quarantine("20260101-000006"),
+        &[(&x, &quarantine("20260101-000006").join("000-x"))],
+    ); // applied
+    plan("20260101-000007", now, item);
+    let q7 = quarantine("20260101-000007");
+    fs::create_dir_all(&q7).unwrap();
+    fs::write(q7.join("journal.json"), "{ nope").unwrap(); // journal that cannot be read
+    plan("20260101-000008", now, item);
+    write_journal_state(
+        &quarantine("20260101-000008"),
+        &[(&x, &quarantine("20260101-000008").join("000-x"))],
+        0,
+        "restored",
+    );
+    let q8 = quarantine("20260101-000008");
+    let mixed = fs::read_to_string(q8.join("journal.json")).unwrap();
+    let applied = mixed.replace("restored", "quarantined");
+    let both = format!(
+        "[{},{}]",
+        &mixed.trim()[1..mixed.trim().len() - 1],
+        &applied.trim()[1..applied.trim().len() - 1]
+    );
+    fs::write(q8.join("journal.json"), both).unwrap(); // part restored, part still applied
+    plan("20260101-000009", now, item);
+    let q9 = quarantine("20260101-000009");
+    fs::create_dir_all(&q9).unwrap();
+    fs::write(
+        q9.join("journal.json"),
+        r#"[{"original":"a","quarantine":"b"}]"#,
+    )
+    .unwrap(); // an entry that cannot be decoded
+    fs::write(dir.join("broken.json"), "{ nope").unwrap();
+    fs::write(dir.join("notes.txt"), "keep").unwrap();
+
+    let names = || {
+        let mut v: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let all = names();
+    let journals_before: Vec<PathBuf> = files_under(&h.join("agentdisk/quarantine"));
+
+    // A dry run lists the plans and removes nothing.
+    let (code, out, err) = run(&h, &["plans", "--prune", "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    for id in ["000001", "000002", "000003", "000004"] {
+        assert!(
+            out.contains(&format!("Would remove plan 20260101-{id}")),
+            "{out}"
+        );
+    }
+    for id in ["000005", "000006", "000007", "000008", "000009"] {
+        assert!(
+            !out.contains(&format!("Would remove plan 20260101-{id}")),
+            "{out}"
+        );
+    }
+    assert!(out.contains("Kept plan file broken: unreadable"), "{out}");
+    assert!(out.contains("Would remove 4 plan file(s)"), "{out}");
+    assert_eq!(names(), all);
+
+    // A bad number is the usual error, and the switches need --prune.
+    let (code, _, err) = run(&h, &["plans", "--prune", "--older-than", "soon"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--older-than needs a number, got 'soon'"),
+        "{err}"
+    );
+    let (code, _, err) = run(&h, &["plans", "--dry-run"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("only works with --prune"), "{err}");
+    assert_eq!(names(), all);
+
+    // The real run removes exactly those files.
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Removed plan 20260101-000004 (not applied)"),
+        "{out}"
+    );
+    assert!(out.contains("Removed 4 plan file(s)"), "{out}");
+    let left: Vec<String> = [
+        "20260101-000005.json",
+        "20260101-000006.json",
+        "20260101-000007.json",
+        "20260101-000008.json",
+        "20260101-000009.json",
+        "broken.json",
+        "notes.txt",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(names(), left);
+    assert_eq!(
+        files_under(&h.join("agentdisk/quarantine")),
+        journals_before
+    );
+
+    // Nothing more to do.
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("No saved plans to prune"), "{out}");
+
+    // --older-than 0 also takes the plan that was never applied, but not the applied ones.
+    let (code, out, err) = run(&h, &["plans", "--prune", "--older-than", "0"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Removed plan 20260101-000005 (not applied)"),
+        "{out}"
+    );
+    assert_eq!(
+        names(),
+        [
+            "20260101-000006.json",
+            "20260101-000007.json",
+            "20260101-000008.json",
+            "20260101-000009.json",
+            "broken.json",
+            "notes.txt"
+        ]
+    );
+    fs::remove_dir_all(&h).unwrap();
+}
+
 /// Write a quarantine journal by hand: (original, quarantine) pairs.
 fn write_journal(dir: &Path, entries: &[(&Path, &Path)]) {
     write_journal_at(dir, entries, 0);
