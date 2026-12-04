@@ -28,6 +28,7 @@
 - New: [docs/json.md](docs/json.md) documents the `--json` output of `scan`, `advise`, `check`, `size`, `explain`, `plan`, `plans` and `adapters`, and a test keeps it in step with the code. `check`, `size` and `explain` objects now start with `"schema_version": 1`; `advise` and `adapters` stay top-level arrays, with `schema_version` on each record. Thanks to @ViktorBystrov72! (#32, #87)
 - New: `scripts/sample-projects.sh` (macOS and Linux) builds a throwaway sample workspace with old and recent build folders and two worktrees, and prints the commands to try `scan`, `plan`, `explain`, `apply` and `restore` on it with an isolated home. Thanks to @ViktorBystrov72! (#33, #89)
 - New adapter: Playwright's shared browser downloads (`~/.cache/ms-playwright`, `~/Library/Caches/ms-playwright`, `%LOCALAPPDATA%\ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH`) are reported as class `download` and never planned. A build folder, worktree or cache that contains a tool download is skipped by `plan`, `apply` and `explain`. Thanks to @ViktorBystrov72! (#5, #90)
+- New: `agentdisk plans --prune [--older-than DAYS] [--dry-run]` removes saved plan files nobody needs: empty, restored and purged plans, and never-applied plans older than 30 days (or DAYS). An applied plan, an unreadable file and a plan whose quarantine journal cannot be read in full are kept; the quarantine and the journals are never touched. CLI only. Thanks to @Beehtrix! (#50, #94)
 
 ## 0.3.1
 
