@@ -127,6 +127,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("ollama", include_str!("../adapters/ollama.toml")),
     ("lmstudio", include_str!("../adapters/lmstudio.toml")),
     ("huggingface", include_str!("../adapters/huggingface.toml")),
+    ("playwright", include_str!("../adapters/playwright.toml")),
     ("godot", include_str!("../adapters/godot.toml")),
     ("reverseport", include_str!("../adapters/reverseport.toml")),
 ];
@@ -538,6 +539,24 @@ mod tests {
         }
         let ids: std::collections::HashSet<_> = adapters.iter().map(|a| &a.id).collect();
         assert_eq!(ids.len(), adapters.len(), "duplicate ids");
+    }
+
+    #[test]
+    fn playwright_browsers_are_downloads_on_every_platform() {
+        let (adapters, _) = load(&[]);
+        let adapter = adapters.iter().find(|a| a.id == "playwright").unwrap();
+        for platform in ["linux", "macos", "windows"] {
+            let mut paths = adapter
+                .paths
+                .iter()
+                .filter(|p| p.platforms.iter().any(|v| v == platform));
+            let browsers = paths.next().unwrap();
+            assert_eq!(browsers.class, Class::Download);
+            assert!(browsers
+                .template
+                .starts_with("{env:PLAYWRIGHT_BROWSERS_PATH|"));
+            assert!(paths.next().is_none());
+        }
     }
 
     #[test]

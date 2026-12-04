@@ -607,6 +607,7 @@ pub fn to_json(list: &[Advice]) -> Value {
         list.iter()
             .map(|a| {
                 Value::obj(vec![
+                    ("schema_version", 1u64.into()),
                     ("title", a.title.as_str().into()),
                     ("detail", a.detail.as_str().into()),
                     ("saving_bytes", a.saving.into()),
