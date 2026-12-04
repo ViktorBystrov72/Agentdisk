@@ -1,0 +1,21 @@
+id = "playwright"
+name = "Playwright"
+vendor = "Microsoft"
+docs = ["https://playwright.dev/docs/browsers#managing-browser-binaries"]
+policy = "Browser downloads are shared by Playwright installations."
+cleanup = "npx playwright uninstall (this installation) or npx playwright uninstall --all (all installations)"
+verified = "2026-12 from docs and macOS"
+
+[[path]]
+id = "browsers"
+path = "{env:PLAYWRIGHT_BROWSERS_PATH|xdg_cache/ms-playwright}"
+class = "download"
+documented = true
+platforms = ["windows", "linux"]
+
+[[path]]
+id = "browsers"
+path = "{env:PLAYWRIGHT_BROWSERS_PATH|home/Library/Caches/ms-playwright}"
+class = "download"
+documented = true
+platforms = ["macos"]

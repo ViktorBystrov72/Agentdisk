@@ -78,6 +78,7 @@ pub fn render(h: &Health) -> String {
 
 pub fn to_json(h: &Health) -> Value {
     Value::obj(vec![
+        ("schema_version", 1u64.into()),
         ("free_bytes", h.free.into()),
         ("total_bytes", h.total.into()),
         (

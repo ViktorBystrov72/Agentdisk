@@ -254,6 +254,11 @@ pub fn explain(path: &Path) -> Result<Explanation, String> {
         }
     }
 
+    if matches!(verdict, Verdict::Cleanable(_)) {
+        if let Err(reason) = cleanup::keep_downloads(&p, &cleanup::download_paths(&adapters)) {
+            verdict = Verdict::Keep(reason);
+        }
+    }
     if facts.is_empty() {
         facts.push("agentdisk does not know this folder. It is never planned for cleanup.".into());
     }
@@ -304,6 +309,7 @@ pub fn to_json(e: &Explanation) -> Value {
         Verdict::Unknown => ("unknown", None),
     };
     Value::obj(vec![
+        ("schema_version", 1u64.into()),
         ("path", display(&e.path).into()),
         ("owner", e.owner.clone().into()),
         ("class", e.class.map(|c| c.as_str()).into()),

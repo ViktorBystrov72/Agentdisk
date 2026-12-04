@@ -56,6 +56,7 @@ fn tool(name: &str, title: &str, desc: &str, props: Vec<(&str, Value)>, read_onl
 }
 
 pub fn tools() -> Value {
+    let json = || ("json", Value::obj(vec![("type", "boolean".into())]));
     let num = |d: &str| {
         Value::obj(vec![
             ("type", "integer".into()),
@@ -68,7 +69,7 @@ pub fn tools() -> Value {
             "agentdisk_scan",
             "Scan agent disk use",
             "Show how much disk space AI coding agents use: agent data (transcripts, checkpoints, caches), git worktrees, and dependency/build folders. Read-only.",
-            vec![("projects", projects_schema()), ("json", Value::obj(vec![("type", "boolean".into())]))],
+            vec![("projects", projects_schema()), json()],
             true,
         ),
         tool(
@@ -82,14 +83,14 @@ pub fn tools() -> Value {
             "agentdisk_explain",
             "Explain a folder",
             "Say what a folder is (agent data, git worktree, build folder), which agent or tool made it, and whether a cleanup plan would include it and why. Read-only.",
-            vec![("path", Value::obj(vec![("type", "string".into())]))],
+            vec![("path", Value::obj(vec![("type", "string".into())])), json()],
             true,
         ),
         tool(
             "agentdisk_advise",
             "Disk saving advice",
             "Suggest ways to need less space: shared package stores (pnpm, uv), duplicate dependency trees across worktrees, cache cleanup commands, agent settings. Read-only; runs nothing.",
-            vec![("projects", projects_schema())],
+            vec![("projects", projects_schema()), json()],
             true,
         ),
         tool(
@@ -149,6 +150,15 @@ fn days_arg(args: &Value, name: &str, default: u64) -> Result<u64, String> {
         .ok_or_else(|| format!("'{name}' must be a whole number of days (0 or more)"))
 }
 
+fn json_requested(args: &Value) -> Result<bool, String> {
+    match args.get("json") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "'json' must be a boolean".into()),
+    }
+}
+
 /// Run one tool. `Err` = tool error shown to the model.
 pub fn call(name: &str, args: &Value) -> Result<String, String> {
     let cfg = config::load();
@@ -190,11 +200,23 @@ pub fn call(name: &str, args: &Value) -> Result<String, String> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("missing 'path'")?;
-            explain::explain(std::path::Path::new(p)).map(|e| explain::render(&e))
+            let json = json_requested(args)?;
+            let e = explain::explain(std::path::Path::new(p))?;
+            Ok(if json {
+                explain::to_json(&e).to_string()
+            } else {
+                explain::render(&e)
+            })
         }
         "agentdisk_advise" => {
+            let json = json_requested(args)?;
             let r = scan::run(&scan_opts(args)?);
-            Ok(advise::render(&advise::advise(&r)))
+            let advice = advise::advise(&r);
+            Ok(if json {
+                advise::to_json(&advice).pretty()
+            } else {
+                advise::render(&advice)
+            })
         }
         "agentdisk_plan" => {
             let opts = PlanOptions {
