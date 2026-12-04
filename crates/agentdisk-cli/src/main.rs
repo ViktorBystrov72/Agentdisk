@@ -882,14 +882,27 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
     };
     let rest = &args[1..];
     match cmd.as_str() {
-        "-h" | "--help" | "help" => {
-            outln!("{HELP}")?;
-            Ok(ExitCode::SUCCESS)
-        }
+        "-h" | "--help" | "help" => match rest {
+            [] => {
+                outln!("{HELP}")?;
+                Ok(ExitCode::SUCCESS)
+            }
+            [topic] => run_command(topic, &["--help".into()]),
+            [_, extra, ..] => Err(format!("unexpected argument '{extra}'").into()),
+        },
         "-V" | "--version" | "version" => {
+            if let Some(extra) = rest.first() {
+                return Err(format!("unexpected argument '{extra}'").into());
+            }
             outln!("agentdisk {VERSION}")?;
             Ok(ExitCode::SUCCESS)
         }
+        _ => run_command(cmd, rest),
+    }
+}
+
+fn run_command(cmd: &str, rest: &[String]) -> Result<ExitCode, CliError> {
+    match cmd {
         "scan" => cmd_scan(rest),
         "size" => cmd_size(rest),
         "explain" => cmd_explain(rest),

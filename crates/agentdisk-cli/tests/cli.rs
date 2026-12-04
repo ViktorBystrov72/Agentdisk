@@ -273,6 +273,35 @@ fn subcommand_help_explains_each_command() {
 }
 
 #[test]
+fn help_routes_to_subcommands_and_version_rejects_arguments() {
+    let h = tmp("help-topic");
+    for alias in ["help", "--help", "-h"] {
+        for command in [
+            "scan", "size", "explain", "advise", "check", "adapters", "plans", "plan", "apply",
+            "restore", "purge", "compact", "mcp", "config",
+        ] {
+            assert_eq!(
+                run(&h, &[alias, command]),
+                run(&h, &[command, "--help"]),
+                "{alias} {command}"
+            );
+        }
+        let (code, out, err) = run(&h, &[alias, "nosuch"]);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown command 'nosuch'"), "{err}");
+    }
+    for alias in ["version", "--version", "-V"] {
+        let (code, out, err) = run(&h, &[alias, "unused"]);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected argument 'unused'"), "{err}");
+    }
+    assert!(!h.join("agentdisk").exists());
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
 fn mcp_rejects_unknown_options() {
     let h = tmp("mcp-unknown-option");
     let (code, out, err) = run(&h, &["mcp", "--bogus"]);
