@@ -1,20 +1,32 @@
 id = "opencode"
 name = "OpenCode"
 vendor = "SST"
-docs = ["https://opencode.ai/docs/"]
+docs = [
+  "https://opencode.ai/docs/troubleshooting/",
+  "https://opencode.ai/docs/config/",
+]
 policy = "No automatic cleanup of sessions; logs keep the 10 most recent files."
 cleanup = "opencode session delete"
 processes = ["opencode", "opencode.exe"]
-verified = "unverified"
+verified = "2026-12 on macOS 27"
 
 [[path]]
 id = "data"
 path = "{xdg_data}/opencode"
 class = "user-data"
-documented = false
+documented = true
 
 [[path]]
 id = "log"
 path = "{xdg_data}/opencode/log"
 class = "regenerable"
-documented = false
+documented = true
+
+
+[[path]]
+id = "config"
+path = "{xdg_config}/opencode"
+class = "protected"
+documented = true
+platforms = ["macos", "linux"]
+note = "Global OpenCode configuration and extensions."
