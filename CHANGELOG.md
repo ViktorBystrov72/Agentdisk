@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `apply <id> --only 1,3` and `--skip 2` move only the chosen items of a plan. `plan` shows an item number column and `plan --json` a `number` field; quarantine entries keep the item's original plan position, so the rest of a plan can be applied later. Unknown numbers, and `--only` together with `--skip`, exit 2 before anything is checked or moved, and so does a selection that would also move an excluded item inside a selected folder. Thanks to @ViktorBystrov72! (#16, #88)
+- `restore <id> --dry-run` and `--json`: the preview checks every quarantined item with the same checks the real restore uses and writes nothing; `--json` lists each item as `restored`, `would_restore` or `skipped` with the reason. Without the flags nothing changes. Thanks to @ViktorBystrov72! (#24, #93)
+- `agentdisk help <command>`, `--help <command>` and `-h <command>` print that command's usage; an unknown topic and anything after `--version` exit 2. Thanks to @ViktorBystrov72! (#95, #96)
+- The Pi and OpenCode adapters are checked on macOS: Pi's sessions folder is documented and its global extensions folder is reported as protected; OpenCode's data and log folders are documented and its global configuration folder is protected on macOS and Linux. Six adapters still wait for someone who has the tool (#51). Thanks to @ViktorBystrov72! (#51, #98, #99)
 - Config and adapter TOML files now ignore one leading UTF-8 byte order mark so their first key loads correctly. Thanks to @dannyward630! (#25, #39)
 - Adapter files are rejected when a path has a `platforms` value other than `windows`, `macos` or `linux`, or has `kind = "worktree"` without a `marker`. Before, such a path was silently never found, or its worktrees were shown as `git`.
 - New: `agentdisk plans [--json]` lists the saved cleanup plans, newest first, with what each would free and whether it is empty, not applied, applied, restored or purged. A plan file that cannot be read is listed as unreadable. Read-only. Thanks to @ariktadas144! (#31, #37)
