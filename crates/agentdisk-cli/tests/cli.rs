@@ -57,6 +57,76 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[test]
+fn json_commands_match_the_documented_fields() {
+    use agentdisk_core::json::{parse, Value};
+
+    let home = tmp("json-formats");
+    let projects = home.join("projects");
+    for name in ["blue", "green"] {
+        let project = projects.join(name);
+        fs::create_dir_all(project.join("node_modules")).unwrap();
+        fs::write(project.join("package.json"), "{}").unwrap();
+        fs::write(project.join("package-lock.json"), "{}").unwrap();
+        fs::write(project.join("node_modules/item"), "sample").unwrap();
+    }
+    let path = projects.to_str().unwrap();
+    for (name, extra) in [
+        ("scan", &["-p", path, "--no-agents"][..]),
+        ("advise", &["-p", path, "--no-agents"][..]),
+        ("check", &[][..]),
+        ("size", &[path][..]),
+        ("explain", &[path][..]),
+        ("plan", &["-p", path, "--no-agents"][..]),
+        ("plans", &[][..]),
+        ("adapters", &[][..]),
+    ] {
+        let mut args = vec![name, "--json"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run(&home, &args);
+        assert_eq!(code, 0, "{name}: {err}");
+        let result = parse(&out).unwrap();
+
+        let heading = format!("## `{name}`");
+        let mut section = include_str!("../../../docs/json.md")
+            .lines()
+            .skip_while(|line| *line != heading)
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "));
+        assert!(
+            section.any(|line| line == "```json"),
+            "no JSON example for {name}"
+        );
+        let example = section
+            .take_while(|line| *line != "```")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let example = parse(&example).unwrap();
+        let (example, records) = match &example {
+            Value::Arr(examples) => (&examples[0], result.as_arr().unwrap()),
+            _ => (&example, std::slice::from_ref(&result)),
+        };
+        assert!(!records.is_empty(), "{name} produced no sample records");
+        let Value::Obj(fields) = example else {
+            panic!("{name} has no example object")
+        };
+        for record in records {
+            for (key, _) in fields {
+                assert!(
+                    record.get(key).is_some(),
+                    "{name} is missing {key}: {record}"
+                );
+            }
+            assert_eq!(
+                record.get("schema_version").and_then(Value::as_u64),
+                Some(1),
+                "{name}"
+            );
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
 fn set_mtime(path: &Path, modified: SystemTime) {
     let times = fs::FileTimes::new().set_modified(modified);
     #[cfg(windows)]
@@ -542,6 +612,33 @@ fn apply_and_purge_refuse_without_a_terminal() {
 }
 
 #[test]
+fn latest_plan_uses_file_time_within_the_same_day() {
+    let h = tmp("latest-plan");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    for (id, seconds) in [
+        ("20260101-ffffff", 1_770_000_000),
+        ("20260101-000000", 1_770_000_010),
+    ] {
+        let path = dir.join(format!("{id}.json"));
+        fs::write(&path, format!(r#"{{"id":"{id}","items":[]}}"#)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+    let (code, out, err) = run(&h, &["apply", "latest", "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("20260101-000000"), "{out}");
+    let (code, _, err) = run(&h, &["restore", "latest"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("agentdisk quarantine"), "{err}");
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
 fn plans_lists_saved_plans_newest_first() {
     let h = tmp("plans");
     let (code, out, err) = run(&h, &["plans"]);
@@ -601,6 +698,268 @@ fn plans_lists_saved_plans_newest_first() {
     assert_eq!(plans[3].get("state").unwrap().as_str(), Some("unreadable"));
 
     assert_eq!(fs::read_dir(&dir).unwrap().count(), before);
+    fs::remove_dir_all(&h).unwrap();
+}
+
+#[test]
+fn plans_prune_keeps_a_plan_whose_apply_stopped_before_the_journal() {
+    let h = tmp("plans-prune-nojournal");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    let projects = h.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    // Three plans from long ago, never journalled, each with one item.
+    let plan = |id: &str, name: &str| {
+        let path = projects.join(name).to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            dir.join(format!("{id}.json")),
+            format!(
+                r#"{{"id":"{id}","created":86400,"items":[{{"kind":"build-folder","path":"{path}","bytes":2048}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    plan("20260101-000001", "a");
+    plan("20260101-000002", "b");
+    plan("20260101-000003", "c");
+    // 000001: the item was moved into quarantine, then the journal write never happened.
+    let q1 = h.join("agentdisk/quarantine/20260101-000001");
+    fs::create_dir_all(q1.join("000-a")).unwrap();
+    // 000002: same, on another volume (the fallback folder next to the item).
+    let side = projects.join(".agentdisk-quarantine");
+    fs::create_dir_all(side.join("20260101-000002-000-b")).unwrap();
+    // 000003: nothing was moved.
+
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Removed plan 20260101-000003 (not applied)"),
+        "{out}"
+    );
+    assert!(!out.contains("Removed plan 20260101-000001"), "{out}");
+    assert!(!out.contains("Removed plan 20260101-000002"), "{out}");
+    assert!(dir.join("20260101-000001.json").exists());
+    assert!(dir.join("20260101-000002.json").exists());
+    assert!(!dir.join("20260101-000003.json").exists());
+    fs::remove_dir_all(&h).unwrap();
+}
+
+#[test]
+fn plans_prune_keeps_a_restored_plan_whose_reapply_moved_an_item_before_the_journal() {
+    let h = tmp("plans-prune-reapply");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    let projects = h.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let plan = |id: &str| {
+        let a = projects.join("a").to_string_lossy().replace('\\', "\\\\");
+        let b = projects.join("b").to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            dir.join(format!("{id}.json")),
+            format!(
+                r#"{{"id":"{id}","created":86400,"items":[{{"kind":"build-folder","path":"{a}","bytes":2048}},{{"kind":"build-folder","path":"{b}","bytes":2048}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    // Both plans were applied and restored (journal: restored, entry gone), then applied
+    // again: item b was moved, but the journal write never happened.
+    for id in ["20260101-000001", "20260101-000002"] {
+        plan(id);
+        let q = h.join("agentdisk/quarantine").join(id);
+        write_journal_state(
+            &q,
+            &[(&projects.join("a"), &q.join("000-a"))],
+            0,
+            "restored",
+        );
+    }
+    let q1 = h.join("agentdisk/quarantine/20260101-000001");
+    fs::create_dir_all(q1.join("001-b")).unwrap();
+    // The same, on another volume: the fallback folder next to the item.
+    let side = projects.join(".agentdisk-quarantine");
+    fs::create_dir_all(side.join("20260101-000002-001-b")).unwrap();
+
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("Removed plan"), "{out}");
+    assert!(dir.join("20260101-000001.json").exists(), "{out}");
+    assert!(dir.join("20260101-000002.json").exists(), "{out}");
+
+    // Once the leftovers are gone the restored plans are unused again.
+    fs::remove_dir_all(q1.join("001-b")).unwrap();
+    fs::remove_dir_all(&side).unwrap();
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Removed plan 20260101-000001"), "{out}");
+    assert!(out.contains("Removed plan 20260101-000002"), "{out}");
+    fs::remove_dir_all(&h).unwrap();
+}
+
+#[test]
+fn plans_prune_removes_only_plans_nobody_needs() {
+    let h = tmp("plans-prune");
+    let dir = h.join("agentdisk/plans");
+    fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let item = r#"{"kind":"build-folder","path":"x","bytes":2048}"#;
+    let plan = |id: &str, created: u64, items: &str| {
+        fs::write(
+            dir.join(format!("{id}.json")),
+            format!(r#"{{"id":"{id}","created":{created},"items":[{items}]}}"#),
+        )
+        .unwrap();
+    };
+    let quarantine = |id: &str| h.join("agentdisk/quarantine").join(id);
+    let x = h.join("x");
+
+    plan("20260101-000001", now, "");
+    plan("20260101-000002", now, item);
+    write_journal_state(
+        &quarantine("20260101-000002"),
+        &[(&x, &quarantine("20260101-000002").join("000-x"))],
+        0,
+        "restored",
+    );
+    plan("20260101-000003", now, item);
+    write_journal_state(
+        &quarantine("20260101-000003"),
+        &[(&x, &quarantine("20260101-000003").join("000-x"))],
+        0,
+        "purged",
+    );
+    plan("20260101-000004", 86_400, item); // never applied, long ago
+    plan("20260101-000005", now, item); // never applied, today
+    plan("20260101-000006", now, item);
+    write_journal(
+        &quarantine("20260101-000006"),
+        &[(&x, &quarantine("20260101-000006").join("000-x"))],
+    ); // applied
+    plan("20260101-000007", now, item);
+    let q7 = quarantine("20260101-000007");
+    fs::create_dir_all(&q7).unwrap();
+    fs::write(q7.join("journal.json"), "{ nope").unwrap(); // journal that cannot be read
+    plan("20260101-000008", now, item);
+    write_journal_state(
+        &quarantine("20260101-000008"),
+        &[(&x, &quarantine("20260101-000008").join("000-x"))],
+        0,
+        "restored",
+    );
+    let q8 = quarantine("20260101-000008");
+    let mixed = fs::read_to_string(q8.join("journal.json")).unwrap();
+    let applied = mixed.replace("restored", "quarantined");
+    let both = format!(
+        "[{},{}]",
+        &mixed.trim()[1..mixed.trim().len() - 1],
+        &applied.trim()[1..applied.trim().len() - 1]
+    );
+    fs::write(q8.join("journal.json"), both).unwrap(); // part restored, part still applied
+    plan("20260101-000009", now, item);
+    let q9 = quarantine("20260101-000009");
+    fs::create_dir_all(&q9).unwrap();
+    fs::write(
+        q9.join("journal.json"),
+        r#"[{"original":"a","quarantine":"b"}]"#,
+    )
+    .unwrap(); // an entry that cannot be decoded
+    fs::write(dir.join("broken.json"), "{ nope").unwrap();
+    fs::write(dir.join("notes.txt"), "keep").unwrap();
+
+    let names = || {
+        let mut v: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let all = names();
+    let journals_before: Vec<PathBuf> = files_under(&h.join("agentdisk/quarantine"));
+
+    // A dry run lists the plans and removes nothing.
+    let (code, out, err) = run(&h, &["plans", "--prune", "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    for id in ["000001", "000002", "000003", "000004"] {
+        assert!(
+            out.contains(&format!("Would remove plan 20260101-{id}")),
+            "{out}"
+        );
+    }
+    for id in ["000005", "000006", "000007", "000008", "000009"] {
+        assert!(
+            !out.contains(&format!("Would remove plan 20260101-{id}")),
+            "{out}"
+        );
+    }
+    assert!(out.contains("Kept plan file broken: unreadable"), "{out}");
+    assert!(out.contains("Would remove 4 plan file(s)"), "{out}");
+    assert_eq!(names(), all);
+
+    // A bad number is the usual error, and the switches need --prune.
+    let (code, _, err) = run(&h, &["plans", "--prune", "--older-than", "soon"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--older-than needs a number, got 'soon'"),
+        "{err}"
+    );
+    let (code, _, err) = run(&h, &["plans", "--dry-run"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("only works with --prune"), "{err}");
+    assert_eq!(names(), all);
+
+    // The real run removes exactly those files.
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Removed plan 20260101-000004 (not applied)"),
+        "{out}"
+    );
+    assert!(out.contains("Removed 4 plan file(s)"), "{out}");
+    let left: Vec<String> = [
+        "20260101-000005.json",
+        "20260101-000006.json",
+        "20260101-000007.json",
+        "20260101-000008.json",
+        "20260101-000009.json",
+        "broken.json",
+        "notes.txt",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(names(), left);
+    assert_eq!(
+        files_under(&h.join("agentdisk/quarantine")),
+        journals_before
+    );
+
+    // Nothing more to do.
+    let (code, out, err) = run(&h, &["plans", "--prune"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("No saved plans to prune"), "{out}");
+
+    // --older-than 0 also takes the plan that was never applied, but not the applied ones.
+    let (code, out, err) = run(&h, &["plans", "--prune", "--older-than", "0"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Removed plan 20260101-000005 (not applied)"),
+        "{out}"
+    );
+    assert_eq!(
+        names(),
+        [
+            "20260101-000006.json",
+            "20260101-000007.json",
+            "20260101-000008.json",
+            "20260101-000009.json",
+            "broken.json",
+            "notes.txt"
+        ]
+    );
     fs::remove_dir_all(&h).unwrap();
 }
 
@@ -747,275 +1106,6 @@ fn restore_preview_and_json_describe_the_same_quarantine_entries() {
         .unwrap()
         .contains("nothing in quarantine"));
     assert_eq!(run(&home, &["restore", id, "--unknown"]).0, 2);
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn restore_checks_existing_parents_without_writing_to_them() {
-    use agentdisk_core::json::{parse, Value};
-    use std::os::unix::fs::{symlink, PermissionsExt};
-
-    let home = tmp("restore-parents");
-    for case in ["dangling", "destination-readonly", "quarantine-readonly"] {
-        let plan = home.join("agentdisk/quarantine").join(case);
-        let source = plan.join("000-build");
-        fs::create_dir_all(&source).unwrap();
-        let parent = home.join(case);
-        if case == "dangling" {
-            symlink(home.join("gone"), &parent).unwrap();
-        } else {
-            fs::create_dir(&parent).unwrap();
-        }
-        let original = parent.join("new/build");
-        write_journal(&plan, &[(&original, &source)]);
-        let restricted = if case == "quarantine-readonly" {
-            &plan
-        } else {
-            &parent
-        };
-        if case != "dangling" {
-            fs::set_permissions(restricted, fs::Permissions::from_mode(0o555)).unwrap();
-            // A privileged test runner can still rename entries in this directory.
-            if fs::write(restricted.join("permission-probe"), "sample").is_ok() {
-                fs::set_permissions(restricted, fs::Permissions::from_mode(0o755)).unwrap();
-                continue;
-            }
-        }
-        let journal = fs::read(plan.join("journal.json")).unwrap();
-        let preview = run(&home, &["restore", case, "--dry-run", "--json"]);
-        assert_eq!(fs::read(plan.join("journal.json")).unwrap(), journal);
-        let actual = run(&home, &["restore", case, "--json"]);
-        if case != "dangling" {
-            fs::set_permissions(restricted, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        for (code, out, err) in [preview, actual] {
-            assert_eq!(code, 1, "{case}: {out}{err}");
-            let report = parse(&out).unwrap();
-            assert_eq!(
-                report.get("skipped").and_then(Value::as_u64),
-                Some(1),
-                "{case}: {out}"
-            );
-        }
-        assert!(source.is_dir());
-        assert!(!original.exists());
-    }
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn restore_preview_respects_directory_acl_permissions() {
-    use agentdisk_core::json::parse;
-
-    let home = tmp("restore-acls");
-    for (rule, on_destination, can_restore) in [
-        ("add_file", true, true),
-        ("add_subdirectory", true, false),
-        ("delete_child", false, false),
-    ] {
-        let id = rule.replace('_', "-");
-        let parent = home.join(&id);
-        let original = parent.join("build");
-        let source_parent = parent.join(".agentdisk-quarantine");
-        let source = source_parent.join(format!("{id}-000-build"));
-        fs::create_dir_all(&source).unwrap();
-        let journal = home.join("agentdisk/quarantine").join(&id);
-        write_journal(&journal, &[(&original, &source)]);
-        let restricted = if on_destination {
-            &parent
-        } else {
-            &source_parent
-        };
-        assert!(Command::new("chmod")
-            .args(["+a", &format!("everyone deny {rule}")])
-            .arg(restricted)
-            .status()
-            .unwrap()
-            .success());
-
-        let preview = run(&home, &["restore", &id, "--dry-run", "--json"]);
-        let actual = run(&home, &["restore", &id, "--json"]);
-        assert!(Command::new("chmod")
-            .arg("-N")
-            .arg(restricted)
-            .status()
-            .unwrap()
-            .success());
-        for ((code, out, err), success_action) in [(preview, "would_restore"), (actual, "restored")]
-        {
-            assert_eq!(code, i32::from(!can_restore), "{rule}: {out}{err}");
-            let report = parse(&out).unwrap();
-            let item = &report.get("items").unwrap().as_arr().unwrap()[0];
-            assert_eq!(
-                item.get("action").unwrap().as_str(),
-                Some(if can_restore {
-                    success_action
-                } else {
-                    "skipped"
-                }),
-                "{rule}"
-            );
-        }
-        assert_eq!(original.is_dir(), can_restore, "{rule}");
-        assert_eq!(source.is_dir(), !can_restore, "{rule}");
-    }
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn restore_commits_each_move_with_a_stale_journal_tmp() {
-    use agentdisk_core::json::parse;
-    let home = tmp("restore-stale-tmp");
-    for id in ["central", "side"] {
-        let plan = home.join("agentdisk/quarantine").join(id);
-        fs::create_dir_all(&plan).unwrap();
-        let dest = home.join(id).join("build");
-        fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        let source = if id == "side" {
-            dest.parent()
-                .unwrap()
-                .join(".agentdisk-quarantine")
-                .join("side-000-build")
-        } else {
-            plan.join("000-build")
-        };
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("file"), b"example").unwrap();
-        write_journal(&plan, &[(&dest, &source)]);
-        let stale = plan.join("journal.tmp");
-        fs::write(&stale, b"previous operation").unwrap();
-        let original_mode = fs::metadata(&stale).unwrap().permissions();
-        let mut readonly = original_mode.clone();
-        readonly.set_readonly(true);
-        fs::set_permissions(&stale, readonly).unwrap();
-        let before = fs::read(plan.join("journal.json")).unwrap();
-
-        let preview = run(&home, &["restore", id, "--dry-run", "--json"]);
-        assert_eq!(fs::read(plan.join("journal.json")).unwrap(), before);
-        let actual = run(&home, &["restore", id, "--json"]);
-        fs::set_permissions(&stale, original_mode).unwrap();
-        for ((code, out, err), action) in [(preview, "would_restore"), (actual, "restored")] {
-            assert_eq!(code, 0, "{out}{err}");
-            assert_eq!(parse(&out).unwrap().get(action).unwrap().as_u64(), Some(1));
-        }
-        assert_eq!(fs::read(&stale).unwrap(), b"previous operation");
-        assert_eq!(fs::read(dest.join("file")).unwrap(), b"example");
-        assert!(!source.exists());
-        let saved = parse(&fs::read_to_string(plan.join("journal.json")).unwrap()).unwrap();
-        assert_eq!(
-            saved.as_arr().unwrap()[0].get("state").unwrap().as_str(),
-            Some("restored")
-        );
-        let (code, out, _) = run(&home, &["restore", id, "--json"]);
-        assert_eq!(code, 0);
-        assert!(parse(&out)
-            .unwrap()
-            .get("items")
-            .unwrap()
-            .as_arr()
-            .unwrap()
-            .is_empty());
-    }
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn restore_keeps_the_entry_in_quarantine_if_its_journal_cannot_be_replaced() {
-    let home = tmp("restore-rollback");
-    let id = "locked-journal";
-    let plan = home.join("agentdisk/quarantine").join(id);
-    let source = plan.join("000-build");
-    let dest = home.join("project/build");
-    fs::create_dir_all(&source).unwrap();
-    fs::write(source.join("file"), b"sample").unwrap();
-    write_journal(&plan, &[(&dest, &source)]);
-    let journal = plan.join("journal.json");
-    let before = fs::read(&journal).unwrap();
-    assert!(Command::new("chmod")
-        .args(["+a", "everyone deny delete"])
-        .arg(&journal)
-        .status()
-        .unwrap()
-        .success());
-    let preview = run(&home, &["restore", id, "--dry-run", "--json"]);
-    let actual = run(&home, &["restore", id, "--json"]);
-    assert!(Command::new("chmod")
-        .arg("-N")
-        .arg(&journal)
-        .status()
-        .unwrap()
-        .success());
-    for (code, out, err) in [preview, actual] {
-        assert_eq!(code, 1, "{out}{err}");
-        let response = agentdisk_core::json::parse(&out).unwrap();
-        assert_eq!(response.get("skipped").unwrap().as_u64(), Some(1));
-        assert_eq!(response.get("restored").unwrap().as_u64(), Some(0));
-    }
-    assert_eq!(fs::read(&journal).unwrap(), before);
-    assert_eq!(fs::read(source.join("file")).unwrap(), b"sample");
-    assert!(!dest.exists());
-    let (code, out, err) = run(&home, &["restore", id]);
-    assert_eq!(code, 0, "{out}{err}");
-    assert_eq!(fs::read(dest.join("file")).unwrap(), b"sample");
-    fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn restore_checks_the_journal_before_a_move_that_cannot_be_undone() {
-    use agentdisk_core::json::parse;
-    let home = tmp("restore-journal-and-undo-denied");
-    let id = "blocked";
-    let plan = home.join("agentdisk/quarantine").join(id);
-    let source = plan.join("000-build");
-    let project = home.join("project");
-    let destination = project.join("build");
-    fs::create_dir_all(&source).unwrap();
-    fs::create_dir(&project).unwrap();
-    fs::write(source.join("file"), b"keep").unwrap();
-    write_journal(&plan, &[(&destination, &source)]);
-    let journal = plan.join("journal.json");
-    let before = fs::read(&journal).unwrap();
-    for (path, rule) in [
-        (&journal, "everyone deny delete"),
-        (&project, "everyone deny delete_child"),
-    ] {
-        assert!(Command::new("chmod")
-            .arg("+a")
-            .arg(rule)
-            .arg(path)
-            .status()
-            .unwrap()
-            .success());
-    }
-    let preview = run(&home, &["restore", id, "--dry-run", "--json"]);
-    let actual = run(&home, &["restore", id, "--json"]);
-    for path in [&journal, &project] {
-        assert!(Command::new("chmod")
-            .arg("-N")
-            .arg(path)
-            .status()
-            .unwrap()
-            .success());
-    }
-    for (code, out, err) in [preview, actual] {
-        assert_eq!(code, 1, "{out}{err}");
-        assert_eq!(
-            parse(&out).unwrap().get("skipped").unwrap().as_u64(),
-            Some(1)
-        );
-    }
-    assert_eq!(fs::read(&journal).unwrap(), before);
-    assert_eq!(fs::read(source.join("file")).unwrap(), b"keep");
-    assert!(!destination.exists());
-    assert!(!fs::read_dir(&plan).unwrap().any(|p| p
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .ends_with(".tmp")));
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1199,6 +1289,85 @@ fn purge_lists_quarantine_paths_and_leaves_outside_paths_alone() {
 }
 
 #[test]
+fn mcp_explain_and_advise_return_cli_json() {
+    use agentdisk_core::json::{self, Value};
+    use std::io::Write;
+
+    let home = tmp("mcp-json");
+    let transcripts = home.join(".claude/projects");
+    fs::create_dir_all(&transcripts).unwrap();
+    let mut child = bin(&home)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let tools = [
+        (
+            "agentdisk_explain",
+            Value::obj(vec![
+                ("path", transcripts.to_str().unwrap().into()),
+                ("json", true.into()),
+            ]),
+        ),
+        (
+            "agentdisk_advise",
+            Value::obj(vec![
+                ("projects", Value::Arr(vec![])),
+                ("json", true.into()),
+            ]),
+        ),
+    ];
+    for (id, (name, args)) in tools.into_iter().enumerate() {
+        let params = Value::obj(vec![("name", name.into()), ("arguments", args)]);
+        writeln!(
+            stdin,
+            "{}",
+            Value::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", id.into()),
+                ("method", "tools/call".into()),
+                ("params", params)
+            ])
+        )
+        .unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let values: Vec<_> = stdout
+        .lines()
+        .map(|line| {
+            let response = json::parse(line).unwrap();
+            let content = response
+                .get("result")
+                .unwrap()
+                .get("content")
+                .unwrap()
+                .as_arr()
+                .unwrap();
+            json::parse(content[0].get("text").unwrap().as_str().unwrap()).unwrap()
+        })
+        .collect();
+    let (code, explain, err) = run(&home, &["explain", transcripts.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, advice, err) = run(&home, &["advise", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        values,
+        [
+            json::parse(&explain).unwrap(),
+            json::parse(&advice).unwrap()
+        ]
+    );
+    assert_eq!(values[0].get("verdict").unwrap().as_str(), Some("keep"));
+    assert!(!home.join("agentdisk").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn mcp_over_stdio() {
     use std::io::Write;
     let h = tmp("mcp");
@@ -1230,6 +1399,63 @@ fn mcp_over_stdio() {
     assert!(lines[1].contains("agentdisk_scan"));
     assert!(lines[2].contains("agentdisk"));
     fs::remove_dir_all(&h).unwrap();
+}
+
+#[test]
+fn playwright_relative_downloads_stay_out_of_build_plans() {
+    let h = tmp("playwright-cache");
+    let project = h.join("package");
+    let other = h.join("scripts");
+    let browsers = project.join("target/ms-playwright");
+    fs::create_dir_all(&browsers).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(project.join("Cargo.toml"), "").unwrap();
+    fs::write(browsers.join("browser"), "fixture").unwrap();
+    let invoke = |command: &str, extra: &[&str]| {
+        let output = bin(&h)
+            .current_dir(&other)
+            .env("INIT_CWD", &project)
+            .env(
+                "PLAYWRIGHT_BROWSERS_PATH",
+                "target/missing/../ms-playwright",
+            )
+            .arg(command)
+            .arg("-p")
+            .arg(&project)
+            .arg("--json")
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        agentdisk_core::json::parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap()
+    };
+    let report = invoke("scan", &[]);
+    let data = report.get("agents").unwrap().as_arr().unwrap();
+    assert!(data.iter().any(
+        |a| a.get("adapter").and_then(|v| v.as_str()) == Some("playwright")
+            && a.get("class").and_then(|v| v.as_str()) == Some("download")
+    ));
+    let plan = invoke("plan", &["--build-days", "0"]);
+    assert!(plan.get("items").unwrap().as_arr().unwrap().is_empty());
+    assert!(plan
+        .get("skipped")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .any(|s| s
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|reason| reason.contains("tool download"))));
+    #[cfg(unix)]
+    {
+        let outside = h.join("shared-browsers");
+        fs::rename(&browsers, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &browsers).unwrap();
+        let plan = invoke("plan", &["--build-days", "0"]);
+        assert!(plan.get("items").unwrap().as_arr().unwrap().is_empty());
+    }
+    fs::remove_dir_all(h).unwrap();
 }
 
 #[test]

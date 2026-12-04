@@ -107,6 +107,26 @@ fn placeholder(name: &str) -> Option<PathBuf> {
     if let Some(rest) = name.strip_prefix("env:") {
         let (var, fallback) = rest.split_once('|').unwrap_or((rest, ""));
         if let Some(v) = env_path(var) {
+            // Playwright uses "0" for a package-local installation, not a shared cache path.
+            if var == "PLAYWRIGHT_BROWSERS_PATH" {
+                if v.as_os_str() == "0" {
+                    return None;
+                }
+                let base = env_path("INIT_CWD").unwrap_or_default();
+                let absolute = std::path::absolute(base.join(v)).ok()?;
+                // Node's path.resolve collapses ".." even when the preceding component is missing.
+                let mut resolved = PathBuf::new();
+                for part in absolute.components() {
+                    match part {
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        other => resolved.push(other.as_os_str()),
+                    }
+                }
+                return Some(resolved);
+            }
             return Some(v);
         }
         if fallback.is_empty() {

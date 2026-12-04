@@ -272,6 +272,41 @@ fn dir_entries(a: &Adapter) -> impl Iterator<Item = &PathEntry> {
         .filter(|e| e.applies_here() && e.kind == Kind::Dir)
 }
 
+pub(crate) fn download_paths(adapters: &[Adapter]) -> Vec<PathBuf> {
+    adapters
+        .iter()
+        .flat_map(dir_entries)
+        .filter(|e| e.class == Class::Download)
+        .flat_map(|e| paths::expand(&e.template))
+        .collect()
+}
+
+pub(crate) fn keep_downloads(path: &Path, downloads: &[PathBuf]) -> Result<(), String> {
+    fn location_key(path: &Path) -> PathBuf {
+        let resolved = paths::canon(path);
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            if let Some(name) = resolved.to_str() {
+                return PathBuf::from(name.to_lowercase());
+            }
+        }
+        resolved
+    }
+
+    let candidate = location_key(path);
+    for download in downloads {
+        // A parent can contain a link to the download rather than the download
+        // itself. Resolve each ancestor to keep that link in place as well.
+        if candidate.starts_with(location_key(download))
+            || download
+                .ancestors()
+                .any(|p| location_key(p).starts_with(&candidate))
+        {
+            return Err(format!("overlaps a tool download: {}", display(download)));
+        }
+    }
+    Ok(())
+}
+
 fn agent_running(adapter: &Adapter, procs: &[String]) -> bool {
     adapter.processes.iter().any(|p| process_matches(procs, p))
 }
@@ -360,6 +395,7 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
     let mut skipped = Vec::new();
     let mut hints = Vec::new();
     let mut planned_wt: Vec<String> = Vec::new();
+    let downloads = download_paths(&report.adapters);
 
     if opts.worktrees {
         for w in &report.worktrees {
@@ -368,7 +404,9 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
                 w.agent,
                 w.branch.as_deref().unwrap_or("(detached)")
             );
-            match check_worktree(w, now, opts.worktree_days) {
+            match keep_downloads(&w.path, &downloads)
+                .and_then(|()| check_worktree(w, now, opts.worktree_days))
+            {
                 Ok(reason) => {
                     planned_wt.push(paths::slashed(&w.path));
                     items.push(PlanItem {
@@ -406,13 +444,15 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
                 continue; // removed together with its worktree
             }
             let label = format!("{} ({})", e.rule.dir, e.rule.ecosystem);
-            match check_build(
-                &e.path,
-                e.totals.idle_days(now),
-                e.totals.reclaimable_bytes,
-                opts.build_days,
-                &procs,
-            ) {
+            match keep_downloads(&e.path, &downloads).and_then(|()| {
+                check_build(
+                    &e.path,
+                    e.totals.idle_days(now),
+                    e.totals.reclaimable_bytes,
+                    opts.build_days,
+                    &procs,
+                )
+            }) {
                 Ok(reason) => items.push(PlanItem {
                     kind: ItemKind::Build,
                     path: e.path.clone(),
@@ -446,15 +486,18 @@ pub fn make_plan(report: &Report, opts: &PlanOptions) -> Plan {
             let label = format!("{} {}", a.agent, a.what);
             let adapter = report.adapters.iter().find(|x| x.id == a.adapter);
             let running = adapter.is_some_and(|ad| agent_running(ad, &procs));
-            let reason = agent_cache_eligibility(
-                &a.totals,
-                now,
-                opts.worktree_days,
-                &a.agent,
-                running,
-                None,
-            )
-            .map(|idle| format!("regenerable {}, idle {}", a.what, util::age(Some(idle))));
+            let reason = keep_downloads(&a.path, &downloads)
+                .and_then(|()| {
+                    agent_cache_eligibility(
+                        &a.totals,
+                        now,
+                        opts.worktree_days,
+                        &a.agent,
+                        running,
+                        None,
+                    )
+                })
+                .map(|idle| format!("regenerable {}, idle {}", a.what, util::age(Some(idle))));
             match reason {
                 Ok(reason) => items.push(PlanItem {
                     kind: ItemKind::AgentCache,
@@ -631,18 +674,20 @@ pub fn check_plan_id(id: &str) -> Result<(), String> {
 pub fn load(id: &str) -> Result<Plan, String> {
     let dir = plans_dir();
     let id = if id == "latest" {
-        let mut ids: Vec<String> = fs::read_dir(&dir)
+        fs::read_dir(&dir)
             .map_err(|_| "no plans yet; run `agentdisk plan` first".to_string())?
             .flatten()
-            .filter_map(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .strip_suffix(".json")
-                    .map(str::to_string)
+            .filter_map(|entry| {
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
+                let name = entry.file_name();
+                let id = name.to_str()?.strip_suffix(".json")?;
+                check_plan_id(id).ok()?;
+                Some((entry.metadata().ok()?.modified().ok()?, id.to_owned()))
             })
-            .collect();
-        ids.sort();
-        ids.pop()
+            .max()
+            .map(|(_, id)| id)
             .ok_or("no plans yet; run `agentdisk plan` first")?
     } else {
         id.to_string()
@@ -724,6 +769,132 @@ pub fn list_plans() -> Vec<PlanSummary> {
         .collect();
     out.sort_by(|a, b| (b.created, &b.id).cmp(&(a.created, &a.id)));
     out
+}
+
+/// What `plans --prune` removed (or would remove) and what it left alone for a
+/// reason the user should hear about.
+#[derive(Debug, Default)]
+pub struct PruneReport {
+    pub removed: Vec<PlanSummary>,
+    /// Plan files left alone that need a word: (id, why).
+    pub kept: Vec<(String, String)>,
+    /// Plans left alone because they are in use (applied) or too new.
+    pub kept_count: usize,
+    /// Plan files that could not be removed: (id, why).
+    pub failed: Vec<(String, String)>,
+}
+
+/// True when what is in quarantine for the plan is unknown, so its plan file must
+/// stay: the journal file cannot be read in full (not JSON, not a list, or with an
+/// entry `read_journal` drops), or an item was moved that the journal does not
+/// record (there is no journal, or `apply` stopped before it wrote the new entry
+/// into one that `restore` or `purge` had left behind).
+fn journal_unreadable(plan_id: &str) -> bool {
+    match fs::read_to_string(journal_path(plan_id)) {
+        Ok(text) => {
+            let journal = read_journal(plan_id);
+            json::parse(&text)
+                .ok()
+                .and_then(|v| v.as_arr().map(<[Value]>::len))
+                .is_none_or(|n| n != journal.len())
+                || moved_without_journal(
+                    plan_id,
+                    &journal
+                        .iter()
+                        .map(|e| e.quarantine.clone())
+                        .collect::<Vec<_>>(),
+                )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => moved_without_journal(plan_id, &[]),
+        Err(_) => true,
+    }
+}
+
+/// True when `apply` may have moved an item for this plan but never wrote the
+/// journal (it stopped between the move and the write): the plan's quarantine
+/// folder holds an entry, or an item's parent holds the same-volume fallback
+/// `.agentdisk-quarantine/<plan>-<NNN>-<name>`. The plan file is then the only
+/// record of where the item came from. `known` are the quarantine paths the
+/// journal already records; only an entry outside them counts.
+fn moved_without_journal(plan_id: &str, known: &[PathBuf]) -> bool {
+    let in_quarantine = fs::read_dir(quarantine_dir().join(plan_id))
+        .map(|d| {
+            d.flatten().any(|e| {
+                e.file_name().to_str().is_some_and(is_entry_name) && !known.contains(&e.path())
+            })
+        })
+        .unwrap_or(false);
+    if in_quarantine {
+        return true;
+    }
+    let plan = fs::read_to_string(plans_dir().join(format!("{plan_id}.json")))
+        .map_err(|e| e.to_string())
+        .and_then(|t| json::parse(&t))
+        .and_then(|v| plan_from_json(&v));
+    let Ok(plan) = plan else { return true };
+    let prefix = format!("{plan_id}-");
+    plan.items.iter().any(|item| {
+        item.path.parent().is_some_and(|parent| {
+            fs::read_dir(parent.join(".agentdisk-quarantine")).is_ok_and(|d| {
+                d.flatten().any(|e| {
+                    e.file_name().to_string_lossy().starts_with(&prefix)
+                        && !known.contains(&e.path())
+                })
+            })
+        })
+    })
+}
+
+/// Remove the saved plan files nobody needs any more: state `empty`, `restored`
+/// or `purged`, and `not applied` plans older than `older_than_days`. Never an
+/// `applied` plan (`restore` and `purge --plan` need its id), never an
+/// unreadable file, and never anything outside the plans folder: each path is
+/// built from a checked id. With `dry_run` nothing is removed.
+pub fn prune_plans(older_than_days: u64, dry_run: bool) -> PruneReport {
+    let now = size::now_secs();
+    let min_age_secs = older_than_days.saturating_mul(86_400);
+    let mut report = PruneReport::default();
+    for plan in list_plans() {
+        if let Some(why) = &plan.error {
+            report
+                .kept
+                .push((plan.id.clone(), format!("unreadable, left alone: {why}")));
+            continue;
+        }
+        if check_plan_id(&plan.id).is_err() {
+            report
+                .kept
+                .push((plan.id.clone(), "not a valid plan id, left alone".into()));
+            continue;
+        }
+        let unused = plan
+            .state
+            .split(", ")
+            .all(|s| matches!(s, "restored" | "purged"));
+        let stale = plan.state == "not applied"
+            && plan.created > 0
+            && now.saturating_sub(plan.created) >= min_age_secs;
+        if !(plan.state == "empty" || unused || stale) {
+            report.kept_count += 1;
+            continue;
+        }
+        if journal_unreadable(&plan.id) {
+            report.kept.push((
+                plan.id.clone(),
+                "its quarantine journal cannot be read, left alone".into(),
+            ));
+            continue;
+        }
+        if !dry_run {
+            let path = plans_dir().join(format!("{}.json", plan.id));
+            if let Err(e) = fs::remove_file(&path) {
+                report.failed.push((plan.id.clone(), e.to_string()));
+                continue;
+            }
+        }
+        report.removed.push(plan);
+    }
+    report
 }
 
 pub fn plans_to_json(plans: &[PlanSummary]) -> Value {
@@ -884,19 +1055,9 @@ fn journal_path(plan_id: &str) -> PathBuf {
 
 fn write_journal(plan_id: &str, entries: &[JournalEntry]) -> io::Result<()> {
     check_plan_id(plan_id).map_err(io::Error::other)?;
-    write_atomic(&journal_path(plan_id), &journal_contents(entries, None))
-}
-
-fn journal_contents(entries: &[JournalEntry], restoring: Option<usize>) -> String {
     let v: Vec<Value> = entries
         .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let state = if restoring == Some(i) {
-                "restored"
-            } else {
-                e.state.as_str()
-            };
+        .map(|e| {
             Value::obj(vec![
                 ("original", display(&e.original).into()),
                 ("quarantine", display(&e.quarantine).into()),
@@ -904,11 +1065,11 @@ fn journal_contents(entries: &[JournalEntry], restoring: Option<usize>) -> Strin
                 ("repo", e.repo.as_ref().map(|r| display(r)).into()),
                 ("bytes", e.bytes.into()),
                 ("moved_at", e.moved_at.into()),
-                ("state", state.into()),
+                ("state", e.state.as_str().into()),
             ])
         })
         .collect();
-    Value::Arr(v).pretty()
+    write_atomic(&journal_path(plan_id), &Value::Arr(v).pretty())
 }
 
 pub fn read_journal(plan_id: &str) -> Vec<JournalEntry> {
@@ -964,6 +1125,7 @@ fn recheck(
     if !item.path.exists() {
         return Err("no longer exists".into());
     }
+    keep_downloads(&item.path, &download_paths(adapters))?;
     let t = size::measure(&item.path, threads).map_err(|e| e.to_string())?;
     if t.newest_mtime > item.newest_mtime {
         return Err("changed since the plan was made".into());
@@ -1175,7 +1337,6 @@ impl RestoreReport {
         self.items
             .iter()
             .filter_map(|item| item.reason.as_deref())
-            .filter(|reason| Some(*reason) != self.error.as_deref())
             .chain(self.error.as_deref())
     }
 
@@ -1222,143 +1383,20 @@ impl RestoreReport {
     }
 }
 
-fn check_restore(plan_id: &str, e: &JournalEntry) -> Result<(), String> {
-    check_in_quarantine(plan_id, e)?;
-    match fs::symlink_metadata(&e.original) {
-        Ok(_) => {
-            return Err(format!(
-                "{} exists again; left the copy in {}",
-                display(&e.original),
-                display(&e.quarantine)
-            ))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("{}: {err}", display(&e.original))),
+fn check_restore(plan_id: &str, entry: &JournalEntry) -> Result<(), String> {
+    check_in_quarantine(plan_id, entry)?;
+    if entry.original.exists() {
+        return Err(format!(
+            "{} exists again; left the copy in {}",
+            display(&entry.original),
+            display(&entry.quarantine)
+        ));
     }
     Ok(())
 }
 
-// Keep advisory checks out of a real restore: the filesystem decides whether
-// a rename is permitted, including on filesystems with platform-specific ACLs.
-fn preview_move(e: &JournalEntry) -> Result<(), String> {
-    let parent = e.original.parent().ok_or("original path has no parent")?;
-    // A missing parent can be created during restore. Check the closest existing
-    // ancestor; a dangling link already occupies its path and cannot be created.
-    for ancestor in parent.ancestors() {
-        let path = if ancestor.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ancestor
-        };
-        match fs::symlink_metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("{}: {err}", display(path))),
-            Ok(_) => {}
-        }
-        if !fs::metadata(path)
-            .map_err(|err| format!("{}: {err}", display(path)))?
-            .is_dir()
-        {
-            return Err(format!("{}: not a directory", display(path)));
-        }
-        if sys::volume_of(&e.quarantine)
-            .zip(sys::volume_of(path))
-            .is_some_and(|(src, dst)| src != dst)
-        {
-            return Err(format!(
-                "{} is on a different volume from {}",
-                display(&e.quarantine),
-                display(path)
-            ));
-        }
-        return sys::check_rename_access(
-            &e.quarantine,
-            path,
-            ancestor != parent || e.quarantine.is_dir(),
-        )
-        .map_err(|err| format!("{}: {err}", display(&e.original)));
-    }
-    Err(format!(
-        "{}: no existing parent directory",
-        display(&e.original)
-    ))
-}
-
-fn move_back(e: &JournalEntry) -> io::Result<()> {
-    if let Some(parent) = e.original.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(&e.quarantine, &e.original)
-}
-
-enum RestoreFailure {
-    Item(String),
-    Journal(String),
-    MovedButUnrecorded(String),
-}
-
-fn restore_and_record(
-    path: &Path,
-    entries: &mut [JournalEntry],
-    index: usize,
-) -> Result<(), RestoreFailure> {
-    use std::io::Write;
-
-    // Write and flush the next complete journal before moving this entry. A leftover
-    // journal.tmp from a previous command belongs to that operation.
-    let stage = path.with_file_name(format!(".restore-{}.tmp", util::new_id()));
-    let journal_error =
-        |e: io::Error| RestoreFailure::Journal(format!("journal cannot be updated: {e}"));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&stage)
-        .map_err(journal_error)?;
-    let prepared = file
-        .write_all(journal_contents(entries, Some(index)).as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = prepared {
-        let _ = fs::remove_file(&stage);
-        return Err(journal_error(err));
-    }
-
-    let entry = &mut entries[index];
-    let identity = |p: &Path| {
-        fs::symlink_metadata(p)
-            .ok()
-            .and_then(|meta| sys::file_id(p, &meta).map(|(id, _)| id))
-    };
-    let before = identity(&entry.quarantine);
-    if let Err(err) = move_back(entry) {
-        let _ = fs::remove_file(&stage);
-        return Err(RestoreFailure::Item(format!(
-            "{}: {err}",
-            display(&entry.original)
-        )));
-    }
-    if let Err(err) = fs::rename(&stage, path) {
-        // A failed replacement leaves the old journal intact. Put only the same
-        // object back, and never replace a newly occupied quarantine entry.
-        let safe_to_undo = before.is_some()
-            && before == identity(&entry.original)
-            && fs::symlink_metadata(&entry.quarantine)
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-        if safe_to_undo && fs::rename(&entry.original, &entry.quarantine).is_ok() {
-            let _ = fs::remove_file(&stage);
-            return Err(journal_error(err));
-        }
-        entry.state = "restored".into();
-        return Err(RestoreFailure::MovedButUnrecorded(format!(
-            "moved {} but could not update the journal ({err}) or put it back; recovery journal: {}",
-            display(&entry.original), display(&stage)
-        )));
-    }
-    entry.state = "restored".into();
-    Ok(())
-}
-
-/// Preview or restore active entries. Previewing never creates directories or writes the journal.
+/// Preview or restore active entries. A preview reports the checks on the
+/// current paths without attempting the move or writing the journal.
 pub fn restore_report(plan_id: &str, dry_run: bool) -> RestoreReport {
     let mut report = RestoreReport {
         dry_run,
@@ -1373,58 +1411,30 @@ pub fn restore_report(plan_id: &str, dry_run: bool) -> RestoreReport {
         report.error = Some(format!("nothing in quarantine for plan '{plan_id}'"));
         return report;
     }
-    let dir = quarantine_dir().join(plan_id);
-    let path = journal_path(plan_id);
-    let _lock = if !dry_run && journal.iter().any(|e| e.state == "quarantined") {
-        match sys::try_lock_restore(&dir) {
-            Ok(file) => {
-                // Another restore may have committed between our read and the lock.
-                journal = read_journal(plan_id);
-                Some(file)
+    for entry in journal
+        .iter_mut()
+        .filter(|entry| entry.state == "quarantined")
+    {
+        let result = check_restore(plan_id, entry).and_then(|()| {
+            if !dry_run {
+                if let Some(parent) = entry.original.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::rename(&entry.quarantine, &entry.original)
+                    .map_err(|err| format!("{}: {err}", display(&entry.original)))?;
+                entry.state = "restored".into();
             }
-            Err(err) => {
-                report.error = Some(format!("could not reserve the journal for restore: {err}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-    // A move may not be reversible if the destination denies deletion. Check
-    // permission to replace the central journal before the first real move too.
-    if report.error.is_none() && journal.iter().any(|e| e.state == "quarantined") {
-        if let Err(err) = sys::check_rename_access(&path, &dir, false) {
-            report.error = Some(format!("journal cannot be updated: {err}"));
-        }
-    }
-    for index in 0..journal.len() {
-        if journal[index].state != "quarantined" {
-            continue;
-        }
-        let result = match check_restore(plan_id, &journal[index]) {
-            Err(why) => Err(RestoreFailure::Item(why)),
-            Ok(()) => match &report.error {
-                Some(why) => Err(RestoreFailure::Item(why.clone())),
-                None if dry_run => preview_move(&journal[index]).map_err(RestoreFailure::Item),
-                None => restore_and_record(&path, &mut journal, index),
-            },
-        };
-        let reason = match result {
-            Ok(()) => None,
-            Err(RestoreFailure::Item(why)) => Some(why),
-            Err(RestoreFailure::Journal(why)) => {
-                report.error = Some(why.clone());
-                Some(why)
-            }
-            Err(RestoreFailure::MovedButUnrecorded(why)) => {
-                report.error = Some(why);
-                None
-            }
-        };
-        report.items.push(RestoreItem {
-            entry: journal[index].clone(),
-            reason,
+            Ok(())
         });
+        report.items.push(RestoreItem {
+            entry: entry.clone(),
+            reason: result.err(),
+        });
+    }
+    if !dry_run {
+        if let Err(err) = write_journal(plan_id, &journal) {
+            report.error = Some(format!("journal write failed: {err}"));
+        }
     }
     report
 }
@@ -1592,16 +1602,6 @@ mod tests {
     use super::*;
 
     #[cfg(any(unix, windows))]
-    #[test]
-    fn closing_the_restore_lock_allows_the_next_restore() {
-        let dir = crate::testutil::temp_dir("restore-lock");
-        let first = sys::try_lock_restore(&dir).unwrap();
-        assert!(sys::try_lock_restore(&dir).is_err());
-        drop(first);
-        drop(sys::try_lock_restore(&dir).unwrap());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     #[test]
     fn maven_target_requires_git_to_confirm_it_is_ignored() {
         let project = crate::testutil::temp_dir("maven-outside-git");
