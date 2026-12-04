@@ -1,13 +1,24 @@
 id = "pi"
 name = "pi"
-vendor = "pi"
-docs = []
+vendor = "Earendil Works"
+docs = [
+  "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sessions.md",
+  "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md",
+]
 policy = "No automatic cleanup."
 processes = ["pi"]
-verified = "unverified"
+verified = "2026-12 on macOS 27"
 
 [[path]]
 id = "sessions"
 path = "{env:PI_CODING_AGENT_DIR|home/.pi/agent}/sessions"
 class = "user-data"
-documented = false
+documented = true
+
+
+[[path]]
+id = "extensions"
+path = "{env:PI_CODING_AGENT_DIR|home/.pi/agent}/extensions"
+class = "protected"
+documented = true
+note = "User-installed or custom global Pi extensions."
