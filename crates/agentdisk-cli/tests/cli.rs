@@ -1123,6 +1123,124 @@ fn write_journal_state(dir: &Path, entries: &[(&Path, &Path)], moved_at: u64, st
 }
 
 #[test]
+fn restore_preview_and_json_describe_the_same_quarantine_entries() {
+    use agentdisk_core::json::{parse, Value};
+
+    let home = tmp("restore-preview");
+    let id = "20990101-abcdef";
+    let quarantine = home.join("agentdisk/quarantine").join(id);
+    let original = home.join("not-created-yet/build");
+    let existing = home.join("existing");
+    let available = quarantine.join("000-build");
+    let conflict = quarantine.join("001-existing");
+    let missing = quarantine.join("002-missing");
+    let outside = home.join("outside");
+    for dir in [&available, &conflict, &existing, &outside] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("marker"), b"sample").unwrap();
+    }
+    write_journal(
+        &quarantine,
+        &[
+            (&original, &available),
+            (&existing, &conflict),
+            (&home.join("missing-copy"), &missing),
+            (&home.join("other"), &outside),
+        ],
+    );
+    let before = fs::read(quarantine.join("journal.json")).unwrap();
+    let before_files = files_under(&home);
+
+    let (code, text, stderr) = run(&home, &["restore", id, "--dry-run"]);
+    assert_eq!(code, 1, "{text}{stderr}");
+    assert!(
+        text.contains(&format!("restore {}", original.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains("skip") && text.contains("exists again"),
+        "{text}"
+    );
+    for (dry, action) in [(true, "would_restore"), (false, "restored")] {
+        let mut args = vec!["restore", id, "--json"];
+        if dry {
+            args.push("--dry-run");
+        }
+        let (code, out, stderr) = run(&home, &args);
+        assert_eq!(code, 1, "{out}{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        let report = parse(&out).unwrap();
+        assert_eq!(
+            report.get("schema_version").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(report.get("dry_run").and_then(Value::as_bool), Some(dry));
+        assert_eq!(report.get(action).and_then(Value::as_u64), Some(1));
+        assert_eq!(report.get("skipped").and_then(Value::as_u64), Some(3));
+        let items = report.get("items").unwrap().as_arr().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            items[0].get("original").and_then(Value::as_str),
+            original.to_str()
+        );
+        assert_eq!(
+            items[0].get("quarantine").and_then(Value::as_str),
+            available.to_str()
+        );
+        assert_eq!(items[0].get("action").and_then(Value::as_str), Some(action));
+        for item in &items[1..] {
+            assert_eq!(item.get("action").and_then(Value::as_str), Some("skipped"));
+            assert!(item.get("reason").and_then(Value::as_str).is_some());
+        }
+        assert!(items[1]
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("exists again"));
+        assert!(items[3]
+            .get("reason")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("not inside"));
+        if dry {
+            assert_eq!(fs::read(quarantine.join("journal.json")).unwrap(), before);
+            assert_eq!(files_under(&home), before_files);
+            assert!(!original.parent().unwrap().exists());
+        }
+    }
+    assert_eq!(fs::read(original.join("marker")).unwrap(), b"sample");
+    assert!(!available.exists());
+    assert!(conflict.is_dir() && outside.is_dir());
+    let (code, out, _) = run(&home, &["restore", id, "--dry-run", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        parse(&out)
+            .unwrap()
+            .get("items")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let (code, out, _) = run(&home, &["restore", "unknown-plan", "--dry-run", "--json"]);
+    assert_eq!(code, 1);
+    let report = parse(&out).unwrap();
+    assert!(report.get("items").unwrap().as_arr().unwrap().is_empty());
+    assert!(report
+        .get("error")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("nothing in quarantine"));
+    assert_eq!(run(&home, &["restore", id, "--unknown"]).0, 2);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn purge_named_plan_reports_nothing_in_quarantine() {
     let h = tmp("purge-empty-plan");
     let id = "20990101-abcdef";

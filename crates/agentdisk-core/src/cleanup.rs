@@ -1392,47 +1392,138 @@ fn check_in_quarantine(plan_id: &str, e: &JournalEntry) -> Result<(), String> {
     }
 }
 
-/// Move quarantined items of a plan back. Returns (restored, problems).
-pub fn restore(plan_id: &str) -> (Vec<JournalEntry>, Vec<String>) {
-    let mut done = Vec::new();
-    let mut problems = Vec::new();
-    if let Err(e) = check_plan_id(plan_id) {
-        problems.push(e);
-        return (done, problems);
+/// Result of checking or moving one active entry in journal order.
+pub struct RestoreItem {
+    pub entry: JournalEntry,
+    pub reason: Option<String>,
+}
+
+#[derive(Default)]
+pub struct RestoreReport {
+    pub dry_run: bool,
+    pub items: Vec<RestoreItem>,
+    /// A plan or journal error that does not belong to any one item.
+    pub error: Option<String>,
+}
+
+impl RestoreReport {
+    pub fn problems(&self) -> impl Iterator<Item = &str> {
+        self.items
+            .iter()
+            .filter_map(|item| item.reason.as_deref())
+            .chain(self.error.as_deref())
+    }
+
+    pub fn ready_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.reason.is_none())
+            .count()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let dry_run = self.dry_run;
+        let ready = self.ready_count();
+        let items = self
+            .items
+            .iter()
+            .map(|item| {
+                let mut fields = vec![
+                    ("original", display(&item.entry.original).into()),
+                    ("quarantine", display(&item.entry.quarantine).into()),
+                ];
+                match &item.reason {
+                    Some(reason) => {
+                        fields.push(("action", "skipped".into()));
+                        fields.push(("reason", reason.as_str().into()));
+                    }
+                    None => fields.push((
+                        "action",
+                        if dry_run { "would_restore" } else { "restored" }.into(),
+                    )),
+                }
+                Value::obj(fields)
+            })
+            .collect();
+        Value::obj(vec![
+            ("schema_version", 1u64.into()),
+            ("dry_run", dry_run.into()),
+            ("items", Value::Arr(items)),
+            ("restored", (if dry_run { 0 } else { ready }).into()),
+            ("would_restore", (if dry_run { ready } else { 0 }).into()),
+            ("skipped", (self.items.len() - ready).into()),
+            ("error", self.error.as_deref().into()),
+        ])
+    }
+}
+
+fn check_restore(plan_id: &str, entry: &JournalEntry) -> Result<(), String> {
+    check_in_quarantine(plan_id, entry)?;
+    if entry.original.exists() {
+        return Err(format!(
+            "{} exists again; left the copy in {}",
+            display(&entry.original),
+            display(&entry.quarantine)
+        ));
+    }
+    Ok(())
+}
+
+/// Preview or restore active entries. A preview reports the checks on the
+/// current paths without attempting the move or writing the journal.
+pub fn restore_report(plan_id: &str, dry_run: bool) -> RestoreReport {
+    let mut report = RestoreReport {
+        dry_run,
+        ..Default::default()
+    };
+    if let Err(err) = check_plan_id(plan_id) {
+        report.error = Some(err);
+        return report;
     }
     let mut journal = read_journal(plan_id);
     if journal.is_empty() {
-        problems.push(format!("nothing in quarantine for plan '{plan_id}'"));
-        return (done, problems);
+        report.error = Some(format!("nothing in quarantine for plan '{plan_id}'"));
+        return report;
     }
-    for e in journal.iter_mut().filter(|e| e.state == "quarantined") {
-        if let Err(why) = check_in_quarantine(plan_id, e) {
-            problems.push(why);
-            continue;
-        }
-        if e.original.exists() {
-            problems.push(format!(
-                "{} exists again; left the copy in {}",
-                display(&e.original),
-                display(&e.quarantine)
-            ));
-            continue;
-        }
-        if let Some(p) = e.original.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        match fs::rename(&e.quarantine, &e.original) {
-            Ok(()) => {
-                e.state = "restored".into();
-                done.push(e.clone());
+    for entry in journal
+        .iter_mut()
+        .filter(|entry| entry.state == "quarantined")
+    {
+        let result = check_restore(plan_id, entry).and_then(|()| {
+            if !dry_run {
+                if let Some(parent) = entry.original.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::rename(&entry.quarantine, &entry.original)
+                    .map_err(|err| format!("{}: {err}", display(&entry.original)))?;
+                entry.state = "restored".into();
             }
-            Err(err) => problems.push(format!("{}: {err}", display(&e.original))),
+            Ok(())
+        });
+        report.items.push(RestoreItem {
+            entry: entry.clone(),
+            reason: result.err(),
+        });
+    }
+    if !dry_run {
+        if let Err(err) = write_journal(plan_id, &journal) {
+            report.error = Some(format!("journal write failed: {err}"));
         }
     }
-    if let Err(e) = write_journal(plan_id, &journal) {
-        problems.push(format!("journal write failed: {e}"));
-    }
-    (done, problems)
+    report
+}
+
+/// Move quarantined items of a plan back. Returns (restored, problems).
+pub fn restore(plan_id: &str) -> (Vec<JournalEntry>, Vec<String>) {
+    let report = restore_report(plan_id, false);
+    let problems = report.problems().map(str::to_owned).collect();
+    let restored = report
+        .items
+        .into_iter()
+        .filter(|i| i.reason.is_none())
+        .map(|i| i.entry)
+        .collect();
+    (restored, problems)
 }
 
 /// (entries `purge` may delete with their plan id, entries left out and why,
@@ -1584,6 +1675,7 @@ pub fn plan_now(opts: &PlanOptions) -> (Plan, Report) {
 mod tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
     #[test]
     fn maven_target_requires_git_to_confirm_it_is_ignored() {
         let project = crate::testutil::temp_dir("maven-outside-git");
