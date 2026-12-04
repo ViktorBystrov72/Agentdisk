@@ -952,6 +952,10 @@ pub fn render_plans(plans: &[PlanSummary]) -> String {
 }
 
 pub fn render_plan(p: &Plan, path: Option<&Path>) -> String {
+    render_plan_with_paths(p, path, false)
+}
+
+pub fn render_plan_with_paths(p: &Plan, path: Option<&Path>, full_paths: bool) -> String {
     let mut out = format!("agentdisk plan {}\n", p.id);
     out.push_str("This is only a plan. Nothing was moved or deleted.\n\n");
     if p.items.is_empty() {
@@ -974,7 +978,7 @@ pub fn render_plan(p: &Plan, path: Option<&Path>) -> String {
                     human(i.bytes),
                     i.label.clone(),
                     i.reason.clone(),
-                    util::short_path(&display(&i.path), 60),
+                    util::table_path(&i.path, 60, full_paths),
                 ]
             })
             .collect();
@@ -995,7 +999,7 @@ pub fn render_plan(p: &Plan, path: Option<&Path>) -> String {
                     human(s.bytes),
                     s.label.clone(),
                     s.reason.clone(),
-                    util::short_path(&display(&s.path), 60),
+                    util::table_path(&s.path, 60, full_paths),
                 ]
             })
             .collect();

@@ -106,6 +106,15 @@ pub fn new_id() -> String {
     )
 }
 
+pub(crate) fn table_path(path: &Path, max: usize, full_paths: bool) -> String {
+    let display = crate::paths::display(path);
+    if full_paths {
+        display
+    } else {
+        short_path(&display, max)
+    }
+}
+
 /// Shorten long paths for tables: keep the end.
 pub fn short_path(p: &str, max: usize) -> String {
     let n = p.chars().count();

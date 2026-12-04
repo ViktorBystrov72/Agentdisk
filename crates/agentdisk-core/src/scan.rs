@@ -375,6 +375,10 @@ fn wt_status(w: &WorktreeItem) -> String {
 
 /// Human-readable report.
 pub fn render(r: &Report) -> String {
+    render_with_paths(r, false)
+}
+
+pub fn render_with_paths(r: &Report, full_paths: bool) -> String {
     let now = r.generated;
     let mut out = format!("agentdisk scan — {}\n", util::datetime(now));
     out.push_str("Read-only. Nothing was changed.\n\n");
@@ -394,7 +398,7 @@ pub fn render(r: &Report) -> String {
                     a.class.to_string(),
                     human(a.totals.allocated_bytes),
                     util::age(a.totals.idle_days(now)),
-                    util::short_path(&display(&a.path), 60),
+                    util::table_path(&a.path, 60, full_paths),
                 ]
             })
             .collect();
@@ -432,7 +436,7 @@ pub fn render(r: &Report) -> String {
                     human(w.totals.allocated_bytes),
                     human(w.totals.reclaimable_bytes),
                     wt_status(w),
-                    util::short_path(&display(&w.path), 50),
+                    util::table_path(&w.path, 50, full_paths),
                 ]
             })
             .collect();
@@ -473,7 +477,7 @@ pub fn render(r: &Report) -> String {
                     util::age(e.totals.idle_days(now)),
                     human(e.totals.allocated_bytes),
                     human(e.totals.reclaimable_bytes),
-                    util::short_path(&display(&e.path), 60),
+                    util::table_path(&e.path, 60, full_paths),
                 ]
             })
             .collect();
@@ -782,6 +786,23 @@ mod tests {
                 "unexpected JSON summary field {field}"
             );
         }
+    }
+
+    #[test]
+    fn scan_table_can_keep_the_full_path() {
+        let mut entry = eco(None, 4096, 4096);
+        entry.path = PathBuf::from(
+            "start/a-long-folder-name-with-a-prefix-that-must-not-be-cut-in-pipes/node_modules",
+        );
+        let path = display(&entry.path);
+        let report = Report {
+            eco: vec![entry],
+            ..Report::default()
+        };
+        assert!(render_with_paths(&report, true).contains(&path));
+        let terminal = render(&report);
+        assert!(!terminal.contains(&path));
+        assert!(terminal.contains(&util::short_path(&path, 60)));
     }
 
     #[test]
