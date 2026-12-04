@@ -612,6 +612,137 @@ fn apply_and_purge_refuse_without_a_terminal() {
 }
 
 #[test]
+fn apply_selects_original_plan_numbers() {
+    use agentdisk_core::json::Value;
+    let h = tmp("select-items");
+    let plans = h.join("agentdisk/plans");
+    fs::create_dir_all(&plans).unwrap();
+    let mut items = Vec::new();
+    for project in ["first", "second"] {
+        let path = h.join(project).join("node_modules");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.parent().unwrap().join("package.json"), "{}").unwrap();
+        fs::write(path.join("dependency"), "fixture").unwrap();
+        items.push(Value::obj(vec![
+            ("path", path.to_str().unwrap().into()),
+            ("kind", "build-folder".into()),
+            ("bytes", 512u64.into()),
+            ("newest_mtime", u64::MAX.into()),
+        ]));
+    }
+    let plan = Value::obj(vec![("id", "fixture".into()), ("items", items.into())]);
+    fs::write(plans.join("fixture.json"), plan.pretty()).unwrap();
+    for (flag, wanted, other, entry) in [
+        ("--only", "second", "first", "001-node_modules"),
+        ("--skip", "first", "second", "000-node_modules"),
+    ] {
+        let (code, out, err) = run(&h, &["apply", "fixture", "--dry-run", flag, "2"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("Would move 1 item(s)") && out.contains(entry),
+            "{out}"
+        );
+        assert!(out.contains(wanted) && !out.contains(other), "{out}");
+    }
+    for (args, expected) in [
+        (vec!["--only", "9"], "unknown item"),
+        (vec!["--only", "0"], "unknown item"),
+        (vec!["--skip", "1", "2"], "unexpected argument"),
+        (vec!["--skip", "1,"], "comma-separated"),
+        (
+            vec!["--only", "1", "--skip", "2"],
+            "cannot be used together",
+        ),
+        (vec!["--only", "1"], "interactive terminal"),
+    ] {
+        let mut cmd = vec!["apply", "fixture"];
+        cmd.extend(args);
+        let (code, _, err) = run(&h, &cmd);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains(expected), "{err}");
+    }
+    assert!(h.join("first/node_modules/dependency").exists());
+    assert!(h.join("second/node_modules/dependency").exists());
+    assert!(!h.join("agentdisk/quarantine").exists());
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
+fn refusing_to_move_an_excluded_nested_item_precedes_confirmation() {
+    use agentdisk_core::json;
+    let h = tmp("overlapping-items");
+    let project = h.join("project");
+    let outer = project.join("node_modules");
+    let dependency = outer.join("package");
+    let inner = dependency.join("node_modules");
+    fs::create_dir_all(&inner).unwrap();
+    for root in [&project, &dependency] {
+        fs::write(root.join("package.json"), "{}").unwrap();
+    }
+    fs::write(inner.join("fixture"), vec![0x5a; 16384]).unwrap();
+    let (code, out, err) = run(
+        &h,
+        &[
+            "plan",
+            "-p",
+            project.to_str().unwrap(),
+            "-p",
+            dependency.to_str().unwrap(),
+            "--build-days",
+            "0",
+            "--no-agents",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let plan = json::parse(&out).unwrap();
+    let id = plan.get("id").unwrap().as_str().unwrap();
+    let items = plan.get("items").unwrap().as_arr().unwrap();
+    let number = |path: &Path| {
+        let key = agentdisk_core::scan::key(path);
+        items
+            .iter()
+            .find(|i| {
+                agentdisk_core::scan::key(Path::new(i.get("path").unwrap().as_str().unwrap()))
+                    == key
+            })
+            .unwrap()
+            .get("number")
+            .unwrap()
+            .as_u64()
+            .unwrap()
+            .to_string()
+    };
+    let parent = number(&outer);
+    let child = number(&inner);
+    for flag in [
+        vec!["--only", parent.as_str()],
+        vec!["--skip", child.as_str(), "--dry-run"],
+    ] {
+        let mut args = vec!["apply", id];
+        args.extend(flag);
+        let (code, out, err) = run(&h, &args);
+        assert_eq!(code, 2, "{out} {err}");
+        assert!(
+            err.contains(&format!(
+                "item {parent} would also move excluded item {child}"
+            )),
+            "{err}"
+        );
+        assert!(out.is_empty(), "{out}");
+    }
+    let (code, out, err) = run(&h, &["apply", id, "--only", &child, "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Would move 1 item(s)") && out.contains("package"),
+        "{out}"
+    );
+    assert!(inner.join("fixture").is_file());
+    assert!(!h.join("agentdisk/quarantine").exists());
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
 fn latest_plan_uses_file_time_within_the_same_day() {
     let h = tmp("latest-plan");
     let dir = h.join("agentdisk/plans");
