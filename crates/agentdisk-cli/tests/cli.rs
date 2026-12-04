@@ -737,6 +737,34 @@ fn keep_remains_protective_when_paths_or_configuration_are_hard_to_resolve() {
     assert!(String::from_utf8(env_preview.stdout)
         .unwrap()
         .contains("Would move 0 item(s)"));
+    let missing_env = "AGENTDISK_TEST_MISSING_KEEP";
+    fs::write(
+        &config,
+        format!("keep = ['{{env:{missing_env}}}/node_modules']\n"),
+    )
+    .unwrap();
+    let output = bin(&h).env_remove(missing_env).args(args).output().unwrap();
+    assert!(output.status.success());
+    let protected = json::parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    assert!(protected.get("items").unwrap().as_arr().unwrap().is_empty());
+    let output = bin(&h)
+        .env_remove(missing_env)
+        .args(["apply", id, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        out.contains("Would move 0 item(s)") && out.contains(missing_env),
+        "{out}"
+    );
+    fs::write(
+        &config,
+        format!("keep = ['{{env:{missing_env}|home/Café #1}}/node_modules']\n"),
+    )
+    .unwrap();
+    let out = preview();
+    assert!(out.contains("listed under keep"), "{out}");
     for broken in [
         "keep = ['Café #1/node_modules']\nbuild_days = [\n",
         "keep = true\n",

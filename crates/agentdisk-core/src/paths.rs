@@ -240,10 +240,10 @@ fn expand_from(template: &str, base: &Path, strict: bool) -> io::Result<Vec<Path
                         r.push(&p);
                     }
                 }
-                None if strict && !name.starts_with("env:") => {
+                None if strict => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("unknown keep placeholder '{{{name}}}'"),
+                        format!("could not resolve keep placeholder '{{{name}}}'"),
                     ))
                 }
                 None => return Ok(Vec::new()),
