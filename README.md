@@ -36,6 +36,14 @@ agentdisk apply <plan-id>        # you type a code; items move to quarantine
 agentdisk restore <plan-id>      # changed your mind? everything goes back
 ```
 
+### Try it on sample data
+
+From a checkout on macOS or Linux, run [`./scripts/sample-projects.sh`](scripts/sample-projects.sh)
+with Git installed. It creates a temporary workspace and prints commands for scanning it,
+making a plan, and trying apply and restore in your terminal. The sample includes old
+Node and Rust builds, a recent build, and two worktrees. Use the printed `explain` command
+to see why the worktree containing a sample `.env` is kept.
+
 ## Why agentdisk?
 
 - **See the real cost of parallel agents.** Every agent worktree gets its own `node_modules`, `.venv`, `target/` or `.godot/`. agentdisk puts them in one table, per agent.
@@ -72,13 +80,15 @@ On Windows you can run `.\scripts\install.ps1` instead. Check it works: `agentdi
 | `adapters` | Which agents and tools are known, and found here | No |
 | `plan [-p dir]` | Saves a cleanup plan | Writes a plan file |
 | `plans` | Saved plans, newest first, with size and whether they were applied | No |
+| `plans --prune [--older-than DAYS] [--dry-run]` | Removes saved plan files nobody needs: empty, restored and purged plans, and never-applied plans older than 30 days (or DAYS). Never an applied plan. `--dry-run` only lists them | Deletes plan files |
 | `apply <id>` | Moves plan items to quarantine (asks you for a code) | Moves files |
 | `restore <id>` | Puts them back | Moves files |
 | `purge` | Deletes quarantined items older than 7 days (asks you) | Deletes |
 | `compact <dir>` | Windows WOF compression for read-mostly folders | Compresses |
 | `mcp` | MCP server on stdio | No |
 
-Every read command has `--json`. Save your projects folder once with `agentdisk config --init`.
+Every read command has `--json`. See the [JSON formats and examples](docs/json.md).
+Save your projects folder once with `agentdisk config --init`.
 The fast `check` also uses configured adapter folders and the `min_free_gb` and
 `max_worktrees` warning limits (both default to 20). Its CLI flags override those limits.
 
@@ -97,7 +107,7 @@ With Windows PowerShell 5.1, save the snapshot as UTF-8:
 agentdisk scan -p .\projects --json | Out-File last.json -Encoding utf8
 ```
 
-The comparison shows changes in free space and summary totals, plus the ten largest item changes by allocated size. Add `--json` for a `changes` object and a snapshot with exact integer byte counts that you can use for the next comparison. In earlier snapshots, the JSON writer could round counts of 8 PiB or more. When the original count is ambiguous, its delta is reported as unknown and the affected items are listed separately from the ranking, with their paths and any known additions or removals.
+The comparison shows changes in free space and summary totals, plus the ten largest item changes by allocated size. Add `--json` for a `changes` object that scripts can read.
 
 ## What is safe to clean
 
@@ -133,7 +143,7 @@ the `agentdisk` binary, so [install it](#install) first.
 
 Claude Code · Cursor · OpenAI Codex · GitHub Copilot · Gemini CLI · Cline · Roo Code · Windsurf ·
 Kiro · OpenCode · Amp · Aider · Zed · pi · Ollama · LM Studio · Hugging Face cache · Godot editor ·
-ReversePort
+ReversePort · Playwright
 
 Each one is a small TOML file. Missing one, or a path changed? [Add an adapter](docs/adapters.md).
 
@@ -141,7 +151,7 @@ Each one is a small TOML file. Missing one, or a path changed? [Add an adapter](
 
 | | agentdisk | Disk analyzers (WizTree, dua, WinDirStat) | Build cleaners (kondo, npkill) | Agents' own cleanup |
 |---|---|---|---|---|
-| Knows which agent made a folder | Yes, 19 agents and tools | No | No | Only its own |
+| Knows which agent made a folder | Yes, 20 agents and tools | No | No | Only its own |
 | Knows what is safe to delete | Yes, with git checks | No | Build folders only | Its own data |
 | Counts hardlinked bytes once | Yes | Some do | No | — |
 | Undo | Quarantine + restore | No | No | Varies |
