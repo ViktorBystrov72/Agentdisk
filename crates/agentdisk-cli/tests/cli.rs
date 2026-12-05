@@ -797,6 +797,8 @@ fn keep_remains_protective_when_paths_or_configuration_are_hard_to_resolve() {
     for broken in [
         "keep = ['Café #1/node_modules']\nbuild_days = [\n",
         "keep = true\n",
+        r#"keep = [""]"#,
+        "keep = ['   ']\n",
     ] {
         fs::write(&config, broken).unwrap();
         let (code, out, _) = run(&h, &args);
@@ -808,7 +810,11 @@ fn keep_remains_protective_when_paths_or_configuration_are_hard_to_resolve() {
             .as_arr()
             .unwrap()
             .is_empty());
-        assert!(preview().contains("cannot verify keep list"));
+        let out = preview();
+        assert!(
+            out.contains("Would move 0 item(s)") && out.contains("cannot verify keep list"),
+            "{broken}: {out}"
+        );
     }
     #[cfg(unix)]
     {

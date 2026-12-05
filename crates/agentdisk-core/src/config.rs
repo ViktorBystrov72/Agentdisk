@@ -125,7 +125,10 @@ impl Config {
             return KeepPaths(Err(error.clone()));
         }
         let mut kept = Vec::new();
-        for template in self.keep.iter().filter(|t| !t.trim().is_empty()) {
+        for template in &self.keep {
+            if template.trim().is_empty() {
+                return KeepPaths(Err("keep entries must contain a path".into()));
+            }
             let matches = paths::expand_keep(template).and_then(|paths| {
                 for path in paths {
                     kept.push((path.clone(), path_names(&path)?));
