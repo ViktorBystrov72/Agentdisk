@@ -60,7 +60,7 @@ When an existing directory can be identified but some of its contents cannot be 
 {"schema_version":1,"id":"20990101-abcdef","created":1700000000,"total_bytes":0,"items":[],"skipped":[],"hints":[],"warnings":[]}
 ```
 
-`id` identifies the saved plan and `created` is its creation time. `total_bytes` is the estimated reclaimable size of the planned items. Each item gives its `kind` (`worktree`, `build-folder` or `agent-cache`), `path`, optional `repo`, `agent`, `label`, `reason`, estimated `bytes` and `newest_mtime`. Each skipped item gives its path, label, reason and bytes. `hints` and `warnings` contain guidance and scan diagnostics. Running this command saves a plan.
+`id` identifies the saved plan and `created` is its creation time. `total_bytes` is the estimated reclaimable size of the planned items. Each item has a 1-based `number`, the same number accepted by `apply --only` and `apply --skip`. Each item also gives its `kind` (`worktree`, `build-folder` or `agent-cache`), `path`, optional `repo`, `agent`, `label`, `reason`, estimated `bytes` and `newest_mtime`. Each skipped item gives its path, label, reason and bytes. `hints` and `warnings` contain guidance and scan diagnostics. Running this command saves a plan.
 
 ## `plans`
 
