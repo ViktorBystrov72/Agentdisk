@@ -6,7 +6,7 @@ use agentdisk_core::paths::display;
 use agentdisk_core::scan::{self, ScanOptions};
 use agentdisk_core::size::{self, human};
 use agentdisk_core::{adapters, advise, check, compact, config, explain, mcp, VERSION};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -466,18 +466,58 @@ fn cmd_plans(rest: &[String]) -> Result<ExitCode, CliError> {
     })
 }
 
+fn apply_item_numbers(args: &Args, count: usize) -> Result<Option<HashSet<usize>>, String> {
+    let (flag, skip) = match (args.has("only"), args.has("skip")) {
+        (false, false) => return Ok(None),
+        (true, true) => return Err("--only and --skip cannot be used together".into()),
+        (true, false) => ("only", false),
+        (false, true) => ("skip", true),
+    };
+    let mut numbers = HashSet::new();
+    for list in args.many(flag) {
+        for part in list.split(',') {
+            let number = part.trim().parse::<usize>().map_err(|_| {
+                format!("--{flag} expects comma-separated item numbers, got '{part}'")
+            })?;
+            if !(1..=count).contains(&number) {
+                return Err(format!(
+                    "unknown item number {number}: the plan contains {count} item(s)"
+                ));
+            }
+            numbers.insert(number);
+        }
+    }
+    if skip {
+        numbers = (1..=count).filter(|n| !numbers.contains(n)).collect();
+    }
+    Ok(Some(numbers))
+}
+
 fn cmd_apply(rest: &[String]) -> Result<ExitCode, CliError> {
-    let a = parse(rest, &[], &["dry-run"])?;
+    let a = parse(rest, &["only", "skip"], &["dry-run"])?;
     if a.has("help") || a.pos.is_empty() {
-        outln!("agentdisk apply <plan-id|latest> [--dry-run]\n\nRe-checks every item, then moves it to quarantine. Nothing is deleted.\nMust be run by a person in an interactive terminal.")?;
+        outln!("agentdisk apply <plan-id|latest> [--dry-run] [--only N,N | --skip N,N]\n\nRe-checks each selected item, then moves it to quarantine. Nothing is deleted.\nMust be run by a person in an interactive terminal.")?;
         return Ok(if a.pos.is_empty() && !a.has("help") {
             ExitCode::from(2)
         } else {
             ExitCode::SUCCESS
         });
     }
+    if a.pos.len() != 1 {
+        return Err(format!(
+            "unexpected argument '{}'; use comma-separated item numbers with --only or --skip",
+            a.pos[1]
+        )
+        .into());
+    }
     let plan = cleanup::load(&a.pos[0])?;
-    if plan.items.is_empty() {
+    let numbers = apply_item_numbers(&a, plan.items.len())?;
+    plan.validate_selection(numbers.as_ref())?;
+    let chosen: Vec<_> = plan
+        .selected_items(numbers.as_ref())
+        .map(|(_, i)| i)
+        .collect();
+    if chosen.is_empty() {
         outln!("Plan {} has nothing to apply.", plan.id)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -486,10 +526,10 @@ fn cmd_apply(rest: &[String]) -> Result<ExitCode, CliError> {
         outln!(
             "Plan {}: {} item(s), up to {}.",
             plan.id,
-            plan.items.len(),
-            human(plan.total())
+            chosen.len(),
+            human(chosen.iter().map(|i| i.bytes).sum())
         )?;
-        for i in &plan.items {
+        for i in chosen {
             outln!(
                 "  {:>10}  {}  {}",
                 human(i.bytes),
@@ -506,7 +546,7 @@ fn cmd_apply(rest: &[String]) -> Result<ExitCode, CliError> {
             return Ok(ExitCode::SUCCESS);
         }
     }
-    let out = cleanup::apply(&plan, dry);
+    let out = cleanup::apply_selected(&plan, numbers.as_ref(), dry)?;
     let verb = if dry { "Would move" } else { "Moved" };
     let total: u64 = out.moved.iter().map(|m| m.bytes).sum();
     outln!("{verb} {} item(s), {}:", out.moved.len(), human(total))?;
@@ -529,34 +569,50 @@ fn cmd_apply(rest: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn cmd_restore(rest: &[String]) -> Result<ExitCode, CliError> {
-    let a = parse(rest, &[], &[])?;
+    let a = parse(rest, &[], &["dry-run", "json"])?;
     if a.has("help") || a.pos.is_empty() {
-        outln!("agentdisk restore <plan-id>\n\nMoves a plan's quarantined items back to where they were.\nUse an explicit plan ID from `agentdisk quarantine`; restore does not accept 'latest'.")?;
+        outln!("agentdisk restore <plan-id> [--dry-run] [--json]\n\nMoves a plan's quarantined items back to where they were.\nUse an explicit plan ID from `agentdisk quarantine`; restore does not accept 'latest'.\n--dry-run checks the current paths and reports what would be restored without trying to move files or update the journal.\n--json prints per-item outcomes and counts.")?;
         return Ok(if a.pos.is_empty() && !a.has("help") {
             ExitCode::from(2)
         } else {
             ExitCode::SUCCESS
         });
     }
-    if a.pos[0] == "latest" {
+    let id = &a.pos[0];
+    if id == "latest" {
         return Err(CliError::Message(
             "restore does not accept 'latest'; choose a plan ID from `agentdisk quarantine`".into(),
         ));
     }
-    cleanup::check_plan_id(&a.pos[0])?;
-    let (done, problems) = cleanup::restore(&a.pos[0]);
-    outln!("Restored {} item(s).", done.len())?;
-    for d in &done {
-        outln!("  {}", display(&d.original))?;
-    }
-    for p in &problems {
-        eprintln!("  problem: {p}");
-    }
-    Ok(if problems.is_empty() {
-        ExitCode::SUCCESS
+    cleanup::check_plan_id(id)?;
+    let dry_run = a.has("dry-run");
+    let report = cleanup::restore_report(id, dry_run);
+    if a.has("json") {
+        outln!("{}", report.to_json().pretty())?;
+    } else if dry_run {
+        outln!("Would restore {} item(s).", report.ready_count())?;
+        for item in &report.items {
+            let original = display(&item.entry.original);
+            if let Some(why) = &item.reason {
+                outln!("  skip {original}: {why}")?;
+            } else {
+                outln!("  restore {original}")?;
+            }
+        }
+        if let Some(err) = &report.error {
+            eprintln!("  problem: {err}");
+        }
     } else {
-        ExitCode::from(1)
-    })
+        outln!("Restored {} item(s).", report.ready_count())?;
+        for item in report.items.iter().filter(|i| i.reason.is_none()) {
+            outln!("  {}", display(&item.entry.original))?;
+        }
+        for why in report.problems() {
+            eprintln!("  problem: {why}");
+        }
+    }
+    let failed = report.problems().next().is_some();
+    Ok(ExitCode::from(failed as u8))
 }
 
 fn cmd_purge(rest: &[String]) -> Result<ExitCode, CliError> {
@@ -834,14 +890,27 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
     };
     let rest = &args[1..];
     match cmd.as_str() {
-        "-h" | "--help" | "help" => {
-            outln!("{HELP}")?;
-            Ok(ExitCode::SUCCESS)
-        }
+        "-h" | "--help" | "help" => match rest {
+            [] => {
+                outln!("{HELP}")?;
+                Ok(ExitCode::SUCCESS)
+            }
+            [topic] => run_command(topic, &["--help".into()]),
+            [_, extra, ..] => Err(format!("unexpected argument '{extra}'").into()),
+        },
         "-V" | "--version" | "version" => {
+            if let Some(extra) = rest.first() {
+                return Err(format!("unexpected argument '{extra}'").into());
+            }
             outln!("agentdisk {VERSION}")?;
             Ok(ExitCode::SUCCESS)
         }
+        _ => run_command(cmd, rest),
+    }
+}
+
+fn run_command(cmd: &str, rest: &[String]) -> Result<ExitCode, CliError> {
+    match cmd {
         "scan" => cmd_scan(rest),
         "size" => cmd_size(rest),
         "explain" => cmd_explain(rest),
