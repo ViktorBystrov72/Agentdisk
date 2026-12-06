@@ -94,6 +94,8 @@ The fast `check` also uses configured adapter folders and the `min_free_gb` and
 
 ## What is safe to clean
 
+Use `keep = ["{home}/Projects/*/Library"]` in `config.toml` to keep folders visible in scans and out of cleanup. Plans also skip folders inside a kept path and parents that would move a kept folder. Relative keep paths start from the home directory. A saved plan checks the current keep list again when applied. If the configuration or a keep path cannot be read, cleanup skips the candidates and explains why.
+
 | Kind | Planned when… | Never when… |
 |---|---|---|
 | Agent worktrees | clean, idle 7+ days, unlocked, commits on a branch | uncommitted or untracked files, ignored files that are not build output (like `.env`), locked, main worktree |

@@ -12,11 +12,13 @@
 
 use crate::adapters::{parse_toml, TVal};
 use crate::paths;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub projects: Vec<PathBuf>,
+    pub keep: Vec<String>,
     pub worktree_days: u64,
     pub build_days: u64,
     pub max_depth: usize,
@@ -24,12 +26,15 @@ pub struct Config {
     pub max_worktrees: usize,
     pub adapters: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    /// Why cleanup cannot safely determine the configured keep rules.
+    pub keep_error: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             projects: Vec::new(),
+            keep: Vec::new(),
             worktree_days: 7,
             build_days: 14,
             max_depth: 6,
@@ -37,7 +42,138 @@ impl Default for Config {
             max_worktrees: 20,
             adapters: Vec::new(),
             warnings: Vec::new(),
+            keep_error: None,
         }
+    }
+}
+
+/// Display path and all locations by which a kept folder can be moved.
+pub(crate) struct KeepPaths(Result<Vec<(PathBuf, PathNames)>, String>);
+
+struct PathNames {
+    names: Vec<PathBuf>,
+    // A containing directory would move the link itself, even if later ".."
+    // components place the protected target completely outside that directory.
+    links: Vec<PathBuf>,
+}
+
+fn native_key(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        if component == std::path::Component::ParentDir {
+            clean.pop();
+        } else {
+            clean.push(component.as_os_str());
+        }
+    }
+    #[cfg(windows)]
+    let clean = paths::plain(&clean);
+    if cfg!(any(windows, target_os = "macos")) {
+        if let Some(text) = clean.to_str() {
+            return PathBuf::from(text.to_lowercase());
+        }
+    }
+    clean
+}
+
+// Keep the directory entry as well as its target. Resolving a link in the middle of the
+// path can otherwise hide a kept entry from the candidate directory containing that link.
+fn path_names(path: &Path) -> io::Result<PathNames> {
+    let mut current = std::path::absolute(path)?;
+    let mut names = Vec::new();
+    let mut links = Vec::new();
+    // read_link exposes intermediate hops that canonicalize would collapse in one step.
+    // Bound the walk even if a chain cycles or changes while we inspect it.
+    for _ in 0..=40 {
+        names.push(native_key(&current));
+        let mut prefix = PathBuf::new();
+        let mut parts = current.components();
+        let mut next = None;
+        while let Some(component) = parts.next() {
+            prefix.push(component.as_os_str());
+            // A Windows drive or UNC prefix alone is not a directory entry.
+            if !matches!(component, std::path::Component::Normal(_)) {
+                continue;
+            }
+            if fs::symlink_metadata(&prefix)?.is_symlink() {
+                let target = fs::read_link(&prefix)?;
+                prefix.pop();
+                // Canonicalize the containing directory, keeping the entry itself unresolved.
+                // This uses the filesystem's spelling for equivalent directory names on APFS.
+                let parent = fs::canonicalize(&prefix)?;
+                links.push(native_key(&parent.join(component.as_os_str())));
+                next = Some(parent.join(target).join(parts.as_path()));
+                break;
+            }
+        }
+        match next {
+            Some(path) => current = path,
+            None => {
+                names.push(native_key(&fs::canonicalize(&current)?));
+                names.sort();
+                names.dedup();
+                return Ok(PathNames { names, links });
+            }
+        }
+    }
+    Err(io::Error::other("too many symbolic links in keep path"))
+}
+
+impl Config {
+    pub(crate) fn keep_paths(&self) -> KeepPaths {
+        if let Some(error) = &self.keep_error {
+            return KeepPaths(Err(error.clone()));
+        }
+        let mut kept = Vec::new();
+        for template in &self.keep {
+            if template.trim().is_empty() {
+                return KeepPaths(Err("keep entries must contain a path".into()));
+            }
+            let matches = paths::expand_keep(template).and_then(|paths| {
+                for path in paths {
+                    kept.push((path.clone(), path_names(&path)?));
+                }
+                Ok(())
+            });
+            if let Err(error) = matches {
+                return KeepPaths(Err(format!(
+                    "cannot inspect keep entry '{template}': {error}"
+                )));
+            }
+        }
+        KeepPaths(Ok(kept))
+    }
+}
+
+impl KeepPaths {
+    pub(crate) fn check(&self, candidate: &Path) -> Result<(), String> {
+        let entries = self
+            .0
+            .as_ref()
+            .map_err(|reason| format!("cannot verify keep list: {reason}"))?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let keys = path_names(candidate).map_err(|e| {
+            format!(
+                "cannot verify keep list for {}: {e}",
+                paths::display(candidate)
+            )
+        })?;
+        for (path, kept) in entries {
+            if keys.names.iter().any(|key| {
+                kept.names
+                    .iter()
+                    .any(|k| key.starts_with(k) || k.starts_with(key))
+                    || kept.links.iter().any(|link| link.starts_with(key))
+            }) {
+                return Err(format!(
+                    "listed under keep in config.toml ({})",
+                    paths::display(path)
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -46,27 +182,43 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load() -> Config {
-    let Ok(text) = std::fs::read_to_string(path()) else {
-        return Config::default();
-    };
-    parse_config(&text)
+    match fs::read_to_string(path()) {
+        Ok(text) => parse_config(&text),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path()), Err(ref e) if e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Config::default()
+        }
+        Err(e) => {
+            let message = format!("config.toml: {e}");
+            Config {
+                keep_error: Some(message.clone()),
+                warnings: vec![message],
+                ..Config::default()
+            }
+        }
+    }
 }
 
 fn parse_config(text: &str) -> Config {
     let mut c = Config::default();
     match parse_toml(text) {
-        Err(e) => c.warnings.push(format!("config.toml: {e}")),
+        Err(e) => {
+            let message = format!("config.toml: {e}");
+            c.keep_error = Some(message.clone());
+            c.warnings.push(message);
+        }
         Ok(doc) => {
             for (k, v) in &doc.top {
+                let warning_count = c.warnings.len();
                 match k.as_str() {
-                    "projects" | "adapters" => {
-                        let folders: Option<Vec<PathBuf>> = match v {
-                            TVal::Str(folder) => Some(vec![PathBuf::from(folder)]),
+                    "projects" | "adapters" | "keep" => {
+                        let folders: Option<Vec<&str>> = match v {
+                            TVal::Str(folder) => Some(vec![folder.as_str()]),
                             TVal::Arr(values) => {
-                                let folders: Vec<PathBuf> = values
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(PathBuf::from))
-                                    .collect();
+                                let folders: Vec<&str> =
+                                    values.iter().filter_map(TVal::as_str).collect();
                                 let ignored = values.len() - folders.len();
                                 if ignored > 0 {
                                     let entries = if ignored == 1 {
@@ -81,8 +233,9 @@ fn parse_config(text: &str) -> Config {
                             _ => None,
                         };
                         match folders {
-                            Some(folders) if k == "projects" => c.projects = folders,
-                            Some(folders) => c.adapters = folders,
+                            Some(folders) if k == "keep" => c.keep = folders.into_iter().map(str::to_string).collect(),
+                            Some(folders) if k == "projects" => c.projects = folders.into_iter().map(PathBuf::from).collect(),
+                            Some(folders) => c.adapters = folders.into_iter().map(PathBuf::from).collect(),
                             None => c.warnings.push(format!("config.toml: {k} must be a list of folders, like [\"path/to/folder\"]")),
                         }
                     }
@@ -110,10 +263,16 @@ fn parse_config(text: &str) -> Config {
                         .warnings
                         .push(format!("config.toml: unknown key '{other}'")),
                 }
+                if k == "keep" && c.warnings.len() > warning_count {
+                    c.keep_error = c.warnings.last().cloned();
+                }
             }
             for (section, fields) in &doc.tables {
                 for (key, _) in fields {
                     c.warnings.push(format!("config.toml: settings must come before any [section]; '{key}' under [{section}] is ignored"));
+                    if key == "keep" {
+                        c.keep_error = c.warnings.last().cloned();
+                    }
                 }
             }
         }
@@ -139,6 +298,8 @@ fn number(value: &TVal, key: &str, warnings: &mut Vec<String>) -> Option<u64> {
 pub const EXAMPLE: &str = r#"# agentdisk config
 # Folders that hold your repositories (scanned for worktrees and build folders).
 projects = []
+# Folders to keep during cleanup. Templates such as "{home}/Projects/*/Library" are supported.
+keep = []
 # Days without changes before something may be planned for cleanup.
 worktree_days = 7
 build_days = 14
@@ -154,6 +315,31 @@ adapters = []
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_paths_match_folders_parents_and_children_by_component() {
+        let root = paths::canon(&crate::testutil::temp_dir("keep-config"));
+        let project = root.join("project");
+        let kept = project.join("Library");
+        std::fs::create_dir_all(kept.join("nested")).unwrap();
+        std::fs::create_dir_all(project.join("Library-old")).unwrap();
+        let cfg = Config {
+            keep: vec![format!("{}/*/Library", paths::slashed(&root))],
+            ..Config::default()
+        };
+        let matches = cfg.keep_paths();
+        let reason = format!(
+            "listed under keep in config.toml ({})",
+            paths::display(&kept)
+        );
+        for candidate in [&project, &kept, &kept.join("nested")] {
+            assert_eq!(matches.check(candidate), Err(reason.clone()));
+        }
+        assert!(matches.check(&project.join("Library-old")).is_ok());
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(matches.check(&project.join("LIBRARY")), Err(reason));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn valid_config_keeps_all_values_without_warnings() {

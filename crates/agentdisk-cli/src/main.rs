@@ -861,6 +861,7 @@ fn cmd_config(rest: &[String]) -> Result<ExitCode, CliError> {
         "projects: {:?}",
         cfg.projects.iter().map(|p| display(p)).collect::<Vec<_>>()
     )?;
+    outln!("keep: {:?}", cfg.keep)?;
     outln!(
         "worktree_days = {}, build_days = {}, max_depth = {}",
         cfg.worktree_days,

@@ -641,6 +641,228 @@ fn apply_and_purge_refuse_without_a_terminal() {
 }
 
 #[test]
+fn configured_keep_applies_to_new_and_saved_plans() {
+    use agentdisk_core::json;
+    let h = tmp("config-keep");
+    let project = h.join("project");
+    let candidate = project.join("node_modules");
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(project.join("package.json"), "{}").unwrap();
+    fs::write(candidate.join("dependency"), vec![0xab; 16384]).unwrap();
+    let plan_args = [
+        "plan",
+        "-p",
+        project.to_str().unwrap(),
+        "--no-agents",
+        "--build-days",
+        "0",
+        "--json",
+    ];
+    let (code, out, err) = run(&h, &plan_args);
+    assert_eq!(code, 0, "{err}");
+    let first = json::parse(&out).unwrap();
+    assert_eq!(first.get("items").unwrap().as_arr().unwrap().len(), 1);
+    let id = first.get("id").unwrap().as_str().unwrap();
+
+    let (code, _, err) = run(&h, &["config", "--init"]);
+    assert_eq!(code, 0, "{err}");
+    let config = h.join("agentdisk/config.toml");
+    assert!(fs::read_to_string(&config).unwrap().contains("keep = []"));
+    fs::write(&config, format!("keep = ['{}']\n", candidate.display())).unwrap();
+    let (code, shown, err) = run(&h, &["config"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.is_empty() && shown.contains("keep:") && shown.contains("node_modules"));
+    let (code, out, err) = run(&h, &plan_args);
+    assert_eq!(code, 0, "{err}");
+    let kept = json::parse(&out).unwrap();
+    assert!(kept.get("items").unwrap().as_arr().unwrap().is_empty());
+    let reason = kept.get("skipped").unwrap().as_arr().unwrap()[0]
+        .get("reason")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.starts_with("listed under keep in config.toml (") && reason.contains("node_modules"),
+        "{reason}"
+    );
+    let (code, out, err) = run(&h, &["apply", id, "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Would move 0 item(s)") && out.contains(reason),
+        "{out}"
+    );
+    let (code, out, err) = run(&h, &["explain", candidate.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let details = json::parse(&out).unwrap();
+    assert_eq!(details.get("verdict").unwrap().as_str(), Some("keep"));
+    assert_eq!(details.get("reason").unwrap().as_str(), Some(reason));
+    assert!(candidate.join("dependency").is_file());
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
+fn keep_remains_protective_when_paths_or_configuration_are_hard_to_resolve() {
+    use agentdisk_core::json;
+    let h = tmp("keep-policy");
+    let project = h.join("Café #1");
+    let build = project.join("node_modules");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(project.join("package.json"), "{}").unwrap();
+    fs::write(build.join("data"), vec![b'x'; 16384]).unwrap();
+    #[cfg(unix)]
+    {
+        let external = h.join("workspace/external");
+        fs::create_dir_all(&external).unwrap();
+        std::os::unix::fs::symlink(&external, build.join("link")).unwrap();
+    }
+    let config = h.join("agentdisk/config.toml");
+    let args = [
+        "plan",
+        "-p",
+        project.to_str().unwrap(),
+        "--no-agents",
+        "--build-days",
+        "0",
+        "--json",
+    ];
+    let (code, out, err) = run(&h, &args);
+    assert_eq!(code, 0, "{err}");
+    let original = json::parse(&out).unwrap();
+    let id = original.get("id").unwrap().as_str().unwrap();
+
+    let preview = || {
+        let out = bin(&h)
+            .current_dir(h.join("agentdisk"))
+            .args(["apply", id, "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for rule in [
+        "keep = ['Café #1/node_modules'] # comment\n",
+        "keep = ['{home}/Café #1/node_modules']\n",
+        "'keep' = ['{home}/Café #1/node_modules']\n",
+        r#""k\u0065ep" = ['{home}/Café #1/node_modules']"#,
+    ] {
+        fs::write(&config, rule).unwrap();
+        let out = preview();
+        assert!(
+            out.contains("Would move 0 item(s)") && out.contains("listed under keep"),
+            "{out}"
+        );
+    }
+    fs::write(
+        &config,
+        "keep = ['{env:AGENTDISK_TEST_KEEP}/node_modules']\n",
+    )
+    .unwrap();
+    let env_preview = bin(&h)
+        .current_dir(h.join("agentdisk"))
+        .env("AGENTDISK_TEST_KEEP", "Café #1")
+        .args(["apply", id, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(env_preview.stdout)
+        .unwrap()
+        .contains("Would move 0 item(s)"));
+    let missing_env = "AGENTDISK_TEST_MISSING_KEEP";
+    fs::write(
+        &config,
+        format!("keep = ['{{env:{missing_env}}}/node_modules']\n"),
+    )
+    .unwrap();
+    let output = bin(&h).env_remove(missing_env).args(args).output().unwrap();
+    assert!(output.status.success());
+    let protected = json::parse(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    assert!(protected.get("items").unwrap().as_arr().unwrap().is_empty());
+    let output = bin(&h)
+        .env_remove(missing_env)
+        .args(["apply", id, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        out.contains("Would move 0 item(s)") && out.contains(missing_env),
+        "{out}"
+    );
+    fs::write(
+        &config,
+        format!("keep = ['{{env:{missing_env}|home/Café #1}}/node_modules']\n"),
+    )
+    .unwrap();
+    let out = preview();
+    assert!(out.contains("listed under keep"), "{out}");
+    for broken in [
+        "keep = ['Café #1/node_modules']\nbuild_days = [\n",
+        "keep = true\n",
+        r#"keep = [""]"#,
+        "keep = ['   ']\n",
+    ] {
+        fs::write(&config, broken).unwrap();
+        let (code, out, _) = run(&h, &args);
+        assert_eq!(code, 0);
+        assert!(json::parse(&out)
+            .unwrap()
+            .get("items")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .is_empty());
+        let out = preview();
+        assert!(
+            out.contains("Would move 0 item(s)") && out.contains("cannot verify keep list"),
+            "{broken}: {out}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        fs::write(&config, "keep = ['Café #1/node_modules/link']\n").unwrap();
+        assert!(preview().contains("Would move 0 item(s)"));
+        // The first alias points at a second alias inside the build folder.
+        let chain = h.join("indirect");
+        std::os::unix::fs::symlink("Café #1/node_modules/link", &chain).unwrap();
+        fs::write(&config, "keep = ['{home}/indirect']\n").unwrap();
+        assert!(preview().contains("Would move 0 item(s)"));
+        // Traversing the link is necessary even when ".." walks back out of its target.
+        fs::create_dir_all(h.join("kept-sibling")).unwrap();
+        fs::write(
+            &config,
+            "keep = ['{home}/Café #1/node_modules/link/../../kept-sibling']\n",
+        )
+        .unwrap();
+        assert!(preview().contains("Would move 0 item(s)"));
+        #[cfg(target_os = "macos")]
+        if h.join("Cafe\u{301} #1").is_dir() {
+            fs::write(
+                &config,
+                "keep = ['{home}/Cafe\u{301} #1/node_modules/link/../../kept-sibling']\n",
+            )
+            .unwrap();
+            let out = preview();
+            assert!(out.contains("Would move 0 item(s)"), "{out}");
+        }
+        let group = h.join("keep-group");
+        fs::create_dir_all(&group).unwrap();
+        std::os::unix::fs::symlink("missing", group.join("stale")).unwrap();
+        fs::write(&config, "keep = ['{home}/keep-group/*']\n").unwrap();
+        let out = preview();
+        assert!(out.contains("Would move 1 item(s)"), "{out}");
+        std::os::unix::fs::symlink("cycle", group.join("cycle")).unwrap();
+        fs::write(&config, "keep = ['{home}/keep-group/cycle']\n").unwrap();
+        assert!(preview().contains("cannot verify keep list"));
+        let other = project.join(r"node_modules\separate");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(&config, r"keep = ['Café #1/node_modules\separate']").unwrap();
+        let out = preview();
+        assert!(out.contains("Would move 1 item(s)"), "{out}");
+    }
+    assert!(build.join("data").is_file() && !h.join("agentdisk/quarantine").exists());
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
 fn apply_selects_original_plan_numbers() {
     use agentdisk_core::json::Value;
     let h = tmp("select-items");
