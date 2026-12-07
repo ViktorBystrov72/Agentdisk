@@ -273,6 +273,30 @@ fn subcommand_help_explains_each_command() {
 }
 
 #[test]
+fn redirected_scan_and_plan_show_full_paths() {
+    let h = tmp("full-paths");
+    let project = h.join("prefix-that-must-remain-in-the-table-for-a-long-project-name");
+    let output = project.join("node_modules");
+    fs::create_dir_all(&output).unwrap();
+    fs::write(project.join("package.json"), "{}").unwrap();
+    fs::write(output.join("fixture"), "data").unwrap();
+    let display_path = agentdisk_core::paths::display(&agentdisk_core::paths::canon(&output));
+    let folder = project.to_str().unwrap();
+    for (base, extra) in [("scan", &[][..]), ("plan", &["--build-days", "0"][..])] {
+        let mut args = vec![base, "-p", folder, "--no-agents"];
+        args.extend(extra);
+        let (code, out, err) = run(&h, &args);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(&display_path), "{out}");
+        args.push("--full-paths");
+        let (code, out, err) = run(&h, &args);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(&display_path), "{out}");
+    }
+    fs::remove_dir_all(h).unwrap();
+}
+
+#[test]
 fn help_routes_to_subcommands_and_version_rejects_arguments() {
     let h = tmp("help-topic");
     for alias in ["help", "--help", "-h"] {

@@ -72,13 +72,13 @@ On Windows you can run `.\scripts\install.ps1` instead. Check it works: `agentdi
 
 | Command | What it does | Changes disk? |
 |---|---|---|
-| `scan [-p dir]` | Agent and tool data, worktrees, build folders | No |
+| `scan [-p dir] [--full-paths]` | Agent and tool data, worktrees, build folders | No |
 | `explain <dir>` | What a folder is, who made it, may it be cleaned, and why | No |
 | `size <dir>` | Size, size on disk, freed if deleted | No |
 | `advise [-p dir]` | Shared stores (pnpm, uv), duplicates, caches, Docker/WSL disks, agent settings | No |
 | `check` | Fast warning when space is low or worktrees pile up (for hooks) | No |
 | `adapters` | Which agents and tools are known, and found here | No |
-| `plan [-p dir]` | Saves a cleanup plan | Writes a plan file |
+| `plan [-p dir] [--full-paths]` | Saves a cleanup plan | Writes a plan file |
 | `plans` | Saved plans, newest first, with size and whether they were applied | No |
 | `plans --prune [--older-than DAYS] [--dry-run]` | Removes saved plan files nobody needs: empty, restored and purged plans, and never-applied plans older than 30 days (or DAYS). Never an applied plan. `--dry-run` only lists them | Deletes plan files |
 | `apply <id>` | Moves plan items to quarantine (asks for a code). Use `--only 1,3` or `--skip 2` with the item numbers from the plan | Moves files |
@@ -86,6 +86,8 @@ On Windows you can run `.\scripts\install.ps1` instead. Check it works: `agentdi
 | `purge` | Deletes quarantined items older than 7 days (asks you) | Deletes |
 | `compact <dir>` | Windows WOF compression for read-mostly folders | Compresses |
 | `mcp` | MCP server on stdio | No |
+
+Redirected and piped `scan` and `plan` tables show full paths. Use `--full-paths` to see the full paths in a terminal too.
 
 Every read command has `--json`. See the [JSON formats and examples](docs/json.md).
 Save your projects folder once with `agentdisk config --init`.

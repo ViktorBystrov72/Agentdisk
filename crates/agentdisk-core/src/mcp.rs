@@ -176,7 +176,7 @@ pub fn call(name: &str, args: &Value) -> Result<String, String> {
             Ok(if args.get("json").and_then(Value::as_bool) == Some(true) {
                 scan::to_json(&r).pretty()
             } else {
-                scan::render(&r)
+                scan::render_with_paths(&r, true)
             })
         }
         "agentdisk_size" => {
@@ -227,7 +227,7 @@ pub fn call(name: &str, args: &Value) -> Result<String, String> {
             };
             let (plan, _) = cleanup::plan_now(&opts);
             let path = cleanup::save(&plan).map_err(|e| format!("could not save plan: {e}"))?;
-            Ok(cleanup::render_plan(&plan, Some(&path))
+            Ok(cleanup::render_plan_with_paths(&plan, Some(&path), true)
                 + "\nNOTE FOR THE AGENT: you cannot apply this plan. Show the user the command above; they run it themselves.\n")
         }
         "agentdisk_check" => Ok(check::render(&check::run(
