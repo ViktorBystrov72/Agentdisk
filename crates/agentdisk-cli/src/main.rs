@@ -216,12 +216,16 @@ fn human_confirms(what: &str, code: &str) -> Result<bool, String> {
     Ok(line.trim() == code)
 }
 
+fn full_paths(args: &Args) -> bool {
+    args.has("full-paths") || !io::stdout().is_terminal()
+}
+
 fn cmd_scan(rest: &[String]) -> Result<ExitCode, CliError> {
     let mut valued = SCAN_FLAGS.to_vec();
     valued.push("compare");
-    let a = parse(rest, &valued, &["json", "no-agents"])?;
+    let a = parse(rest, &valued, &["json", "no-agents", "full-paths"])?;
     if a.has("help") {
-        outln!("agentdisk scan [-p <dir>]... [--json] [--compare <previous-scan.json>] [--depth N] [--threads N] [--adapters <dir>] [--no-agents]\n\nRead-only report of agent data, worktrees and dependency/build folders.\nWithout -p it scans agent folders only (plus `projects` from config).")?;
+        outln!("agentdisk scan [-p <dir>]... [--json] [--compare <previous-scan.json>] [--depth N] [--threads N] [--adapters <dir>] [--no-agents] [--full-paths]\n\nRead-only report of agent data, worktrees and dependency/build folders.\nWithout -p it scans agent folders only (plus `projects` from config).")?;
         return Ok(ExitCode::SUCCESS);
     }
     no_positionals(&a, Some("-p"))?;
@@ -251,7 +255,7 @@ fn cmd_scan(rest: &[String]) -> Result<ExitCode, CliError> {
     } else if a.has("json") {
         outln!("{}", scan::to_json(&r).pretty())?;
     } else {
-        out!("{}", scan::render(&r))?;
+        out!("{}", scan::render_with_paths(&r, full_paths(&a)))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -400,10 +404,11 @@ fn cmd_plan(rest: &[String]) -> Result<ExitCode, CliError> {
             "no-worktrees",
             "no-build",
             "no-agent-caches",
+            "full-paths",
         ],
     )?;
     if a.has("help") {
-        outln!("agentdisk plan [-p <dir>]... [--worktree-days N] [--build-days N]\n                [--no-worktrees] [--no-build] [--no-agent-caches] [--json]\n                [--depth N] [--threads N] [--adapters <dir>] [--no-agents]\n\nMakes and saves a cleanup plan. Moves nothing. A person applies it with\n`agentdisk apply <id>` in a terminal.")?;
+        outln!("agentdisk plan [-p <dir>]... [--worktree-days N] [--build-days N]\n                [--no-worktrees] [--no-build] [--no-agent-caches] [--json]\n                [--depth N] [--threads N] [--adapters <dir>] [--no-agents] [--full-paths]\n\nMakes and saves a cleanup plan. Moves nothing. A person applies it with\n`agentdisk apply <id>` in a terminal.")?;
         return Ok(ExitCode::SUCCESS);
     }
     no_positionals(&a, Some("-p"))?;
@@ -422,7 +427,10 @@ fn cmd_plan(rest: &[String]) -> Result<ExitCode, CliError> {
     if a.has("json") {
         outln!("{}", cleanup::plan_to_json(&plan).pretty())?;
     } else {
-        out!("{}", cleanup::render_plan(&plan, Some(&path)))?;
+        out!(
+            "{}",
+            cleanup::render_plan_with_paths(&plan, Some(&path), full_paths(&a))
+        )?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -883,6 +891,7 @@ fn cmd_config(rest: &[String]) -> Result<ExitCode, CliError> {
         "projects: {:?}",
         cfg.projects.iter().map(|p| display(p)).collect::<Vec<_>>()
     )?;
+    outln!("keep: {:?}", cfg.keep)?;
     outln!(
         "worktree_days = {}, build_days = {}, max_depth = {}",
         cfg.worktree_days,

@@ -2,8 +2,8 @@
 //! adapters such as `{home}/.claude` or `{vscode:Cursor}/globalStorage`.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 fn env_path(var: &str) -> Option<PathBuf> {
     env::var_os(var)
@@ -159,7 +159,39 @@ fn placeholder(name: &str) -> Option<PathBuf> {
 /// a path segment of exactly `*` matches every child directory.
 /// `{repo}` templates are per-repository and expand to nothing here.
 pub fn expand(template: &str) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = vec![PathBuf::new()];
+    expand_from(template, Path::new(""), false).unwrap_or_default()
+}
+
+/// Keep templates use the home directory as their stable base and surface access errors.
+pub(crate) fn expand_keep(template: &str) -> io::Result<Vec<PathBuf>> {
+    let base = home();
+    if !base.is_absolute() && !Path::new(template).is_absolute() {
+        return Err(io::Error::other(
+            "cannot resolve a relative keep path without an absolute home directory",
+        ));
+    }
+    expand_from(template, &base, true)
+}
+
+// An absent match is fine. A protection rule must distinguish absence from an unreadable folder.
+fn available<T>(result: io::Result<T>, path: &Path, strict: bool) -> io::Result<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if !strict || e.kind() == io::ErrorKind::NotFound => Ok(None),
+        // A file in the middle of a template cannot have matching children.
+        Err(_)
+            if path
+                .ancestors()
+                .any(|p| fs::metadata(p).is_ok_and(|m| !m.is_dir())) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn expand_from(template: &str, base: &Path, strict: bool) -> io::Result<Vec<PathBuf>> {
+    let mut roots = vec![base.to_path_buf()];
     for (i, seg) in split_segments(template).into_iter().enumerate() {
         if i == 0 && seg.is_empty() {
             roots = vec![PathBuf::from("/")];
@@ -175,26 +207,46 @@ pub fn expand(template: &str) -> Vec<PathBuf> {
         if seg == "*" {
             let mut next = Vec::new();
             for r in &roots {
-                if let Ok(entries) = fs::read_dir(r) {
-                    let mut kids: Vec<PathBuf> = entries
-                        .flatten()
-                        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                        .map(|e| e.path())
-                        .collect();
-                    kids.sort();
-                    next.extend(kids);
+                let Some(entries) = available(fs::read_dir(r), r, strict)? else {
+                    continue;
+                };
+                let mut kids = Vec::new();
+                for entry in entries {
+                    let Some(entry) = available(entry, r, strict)? else {
+                        continue;
+                    };
+                    let Some(ty) = available(entry.file_type(), r, strict)? else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let matches_dir = if strict && ty.is_symlink() {
+                        available(fs::metadata(&path), &path, true)?.is_some_and(|m| m.is_dir())
+                    } else {
+                        ty.is_dir()
+                    };
+                    if matches_dir {
+                        kids.push(path);
+                    }
                 }
+                kids.sort();
+                next.extend(kids);
             }
             roots = next;
         } else if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             match placeholder(name) {
-                Some(p) if i == 0 => roots = vec![p],
+                Some(p) if i == 0 => roots = vec![base.join(p)],
                 Some(p) => {
                     for r in &mut roots {
                         r.push(&p);
                     }
                 }
-                None => return Vec::new(),
+                None if strict => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("could not resolve keep placeholder '{{{name}}}'"),
+                    ))
+                }
+                None => return Ok(Vec::new()),
             }
         } else {
             for r in &mut roots {
@@ -202,7 +254,16 @@ pub fn expand(template: &str) -> Vec<PathBuf> {
             }
         }
     }
-    roots.into_iter().filter(|p| p.exists()).collect()
+    if !strict {
+        return Ok(roots.into_iter().filter(|p| p.exists()).collect());
+    }
+    let mut matched = Vec::new();
+    for path in roots {
+        if available(fs::symlink_metadata(&path), &path, true)?.is_some() {
+            matched.push(path);
+        }
+    }
+    Ok(matched)
 }
 
 /// Split on `/` but not inside `{...}` placeholders.

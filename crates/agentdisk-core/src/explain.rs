@@ -48,6 +48,8 @@ fn worktree_root(p: &Path) -> Option<PathBuf> {
 
 pub fn explain(path: &Path) -> Result<Explanation, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", display(path)))?;
+    let cfg = config::load();
+    let kept = cfg.keep_paths();
     if meta.file_type().is_symlink() {
         return Ok(Explanation {
             path: path.to_path_buf(),
@@ -58,12 +60,15 @@ pub fn explain(path: &Path) -> Result<Explanation, String> {
             ],
             owner: None,
             class: None,
-            verdict: Verdict::Keep("links are never touched".into()),
+            verdict: Verdict::Keep(
+                kept.check(path)
+                    .err()
+                    .unwrap_or_else(|| "links are never touched".into()),
+            ),
         });
     }
     let p = canon(path);
     let k = key(&p);
-    let cfg = config::load();
     let now = size::now_secs();
     let totals = size::measure(&p, size::default_threads()).map_err(|e| e.to_string())?;
     let procs = sys::process_names();
@@ -263,6 +268,9 @@ pub fn explain(path: &Path) -> Result<Explanation, String> {
             totals.hardlinked_files,
             human(totals.reclaimable_bytes)
         ));
+    }
+    if let Err(reason) = kept.check(&p) {
+        verdict = Verdict::Keep(reason);
     }
     Ok(Explanation {
         path: p,

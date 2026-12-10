@@ -342,22 +342,22 @@ pub fn parse_toml(src: &str) -> Result<TomlDoc, String> {
             line.push_str(strip_comment(lines[i]).trim());
             i += 1;
         }
-        let (k, v) = line
-            .split_once('=')
+        let equals = unquoted(&line)
+            .find(|(_, ch)| *ch == '=')
+            .map(|(i, _)| i)
             .ok_or_else(|| format!("line {lineno}: expected key = value"))?;
-        let key = k.trim().trim_matches('"').to_string();
-        if key.is_empty() {
+        let k = line[..equals].trim();
+        let key = if k.starts_with(['"', '\'']) {
+            let TVal::Str(key) = parse_value(k).map_err(|e| format!("line {lineno}: {e}"))? else {
+                unreachable!("quoted keys are parsed as strings")
+            };
+            key
+        } else if k.is_empty() {
             return Err(format!("line {lineno}: empty key"));
-        }
-        let mut p = VParser {
-            s: v.trim().as_bytes(),
-            i: 0,
+        } else {
+            k.to_owned()
         };
-        let val = p.value().map_err(|e| format!("line {lineno}: {e}"))?;
-        p.ws();
-        if p.i != p.s.len() {
-            return Err(format!("line {lineno}: unexpected text after value"));
-        }
+        let val = parse_value(&line[equals + 1..]).map_err(|e| format!("line {lineno}: {e}"))?;
         let target = match doc.tables.last_mut() {
             Some((_, f)) => f,
             None => &mut doc.top,
@@ -370,50 +370,51 @@ pub fn parse_toml(src: &str) -> Result<TomlDoc, String> {
     Ok(doc)
 }
 
-fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
-    let mut esc = false;
-    for (idx, c) in line.char_indices() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-        } else if c == '"' {
-            in_str = true;
-        } else if c == '#' {
-            return &line[..idx];
-        }
+fn parse_value(src: &str) -> Result<TVal, String> {
+    let mut parser = VParser {
+        s: src.trim().as_bytes(),
+        i: 0,
+    };
+    let value = parser.value()?;
+    parser.ws();
+    if parser.i != parser.s.len() {
+        return Err("unexpected text after value".into());
     }
-    line
+    Ok(value)
+}
+
+/// Comment and array delimiters count only outside basic and literal TOML strings.
+fn unquoted(line: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut quote = None;
+    let mut escaped = false;
+    line.char_indices().filter(move |&(_, c)| {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None => return true,
+            _ => {}
+        }
+        false
+    })
+}
+
+fn strip_comment(line: &str) -> &str {
+    match unquoted(line).find(|(_, c)| *c == '#') {
+        Some((idx, _)) => &line[..idx],
+        None => line,
+    }
 }
 
 fn bracket_depth(s: &str) -> i32 {
-    let mut d = 0;
-    let mut in_str = false;
-    let mut esc = false;
-    for c in s.chars() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-        } else {
-            match c {
-                '"' => in_str = true,
-                '[' => d += 1,
-                ']' => d -= 1,
-                _ => {}
-            }
-        }
-    }
-    d
+    unquoted(s)
+        .map(|(_, c)| match c {
+            '[' => 1,
+            ']' => -1,
+            _ => 0,
+        })
+        .sum()
 }
 
 struct VParser<'a> {
@@ -505,6 +506,26 @@ impl VParser<'_> {
                         b'\\' => buf.push(b'\\'),
                         b'n' => buf.push(b'\n'),
                         b't' => buf.push(b'\t'),
+                        b'r' => buf.push(b'\r'),
+                        b'b' => buf.push(8),
+                        b'f' => buf.push(12),
+                        b'u' | b'U' => {
+                            let len = if e == b'u' { 4 } else { 8 };
+                            let hex = self
+                                .s
+                                .get(self.i..self.i + len)
+                                .ok_or("short Unicode escape")?;
+                            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                                return Err("bad Unicode escape".into());
+                            }
+                            let code = std::str::from_utf8(hex)
+                                .ok()
+                                .and_then(|t| u32::from_str_radix(t, 16).ok())
+                                .and_then(char::from_u32)
+                                .ok_or("bad Unicode scalar")?;
+                            buf.extend_from_slice(code.encode_utf8(&mut [0; 4]).as_bytes());
+                            self.i += len;
+                        }
                         _ => return Err(format!("unsupported escape '\\{}'", e as char)),
                     }
                 }
