@@ -250,7 +250,12 @@ fn cmd_scan(rest: &[String]) -> Result<ExitCode, CliError> {
             }
             outln!("{}", snapshot.pretty())?;
         } else {
-            out!("{}{}", scan::render(&r), changes.render())?;
+            let show_full_paths = full_paths(&a);
+            out!(
+                "{}{}",
+                scan::render_with_paths(&r, show_full_paths),
+                changes.render(show_full_paths)
+            )?;
         }
     } else if a.has("json") {
         outln!("{}", scan::to_json(&r).pretty())?;

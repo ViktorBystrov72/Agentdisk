@@ -641,7 +641,7 @@ fn scan_keeps_valid_roots_and_the_missing_folder_warning() {
 #[test]
 fn scan_compares_user_saved_snapshot_without_writing() {
     use agentdisk_core::json;
-    let h = tmp("scan-compare");
+    let h = tmp("scan-compare-with-a-long-path-that-must-not-be-abbreviated");
     let transcripts = h.join(".claude/projects");
     fs::create_dir_all(&transcripts).unwrap();
     fs::write(transcripts.join("first.jsonl"), "example").unwrap();
@@ -655,12 +655,20 @@ fn scan_compares_user_saved_snapshot_without_writing() {
     let path = file.to_str().unwrap();
     let (code, output, err) = run(&h, &["scan", "--compare", path]);
     assert_eq!(code, 0, "{err}");
-    let (_, changes) = output.split_once("CHANGES").unwrap();
+    let (report, changes) = output.split_once("CHANGES").unwrap();
+    let full_path = agentdisk_core::paths::display(&agentdisk_core::paths::canon(&transcripts));
+    assert!(report.contains(&full_path), "{report}");
+    assert!(changes.contains(&full_path), "{changes}");
     assert!(
         changes.contains("Free space") && changes.contains("grown"),
         "{changes}"
     );
     assert!(changes.contains("Claude Code transcripts"), "{changes}");
+    let (code, output, err) = run(&h, &["scan", "--compare", path, "--full-paths"]);
+    assert_eq!(code, 0, "{err}");
+    let (report, changes) = output.split_once("CHANGES").unwrap();
+    assert!(report.contains(&full_path), "{report}");
+    assert!(changes.contains(&full_path), "{changes}");
     let (code, output, err) = run(&h, &["scan", "--json", "--compare", path]);
     assert_eq!(code, 0, "{err}");
     let parsed = json::parse(&output).unwrap();

@@ -223,7 +223,7 @@ impl Changes {
         ])
     }
 
-    pub fn render(&self) -> String {
+    pub fn render(&self, full_paths: bool) -> String {
         let age = if self.since > self.now {
             "newer than this scan".to_string()
         } else {
@@ -260,7 +260,11 @@ impl Changes {
                         status.to_string(),
                         i.label.clone(),
                         a.formatted_delta(),
-                        util::short_path(&i.path, 60),
+                        if full_paths {
+                            i.path.clone()
+                        } else {
+                            util::short_path(&i.path, 60)
+                        },
                     ]
                 })
                 .collect::<Vec<_>>()
