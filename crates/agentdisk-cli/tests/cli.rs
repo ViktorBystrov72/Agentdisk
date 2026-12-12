@@ -642,7 +642,7 @@ fn scan_keeps_valid_roots_and_the_missing_folder_warning() {
 fn scan_compares_user_saved_snapshot_without_writing() {
     use agentdisk_core::json;
     let h = tmp("scan-compare-with-a-long-path-that-must-not-be-abbreviated");
-    let transcripts = h.join(".claude/projects");
+    let transcripts = h.join(".claude").join("projects");
     fs::create_dir_all(&transcripts).unwrap();
     fs::write(transcripts.join("first.jsonl"), "example").unwrap();
     let (code, initial, err) = run(&h, &["scan", "--json"]);
@@ -656,7 +656,8 @@ fn scan_compares_user_saved_snapshot_without_writing() {
     let (code, output, err) = run(&h, &["scan", "--compare", path]);
     assert_eq!(code, 0, "{err}");
     let (report, changes) = output.split_once("CHANGES").unwrap();
-    let full_path = agentdisk_core::paths::display(&agentdisk_core::paths::canon(&transcripts));
+    // Agent paths keep the spelling of HOME or USERPROFILE, including Windows short names.
+    let full_path = agentdisk_core::paths::display(&transcripts);
     assert!(report.contains(&full_path), "{report}");
     assert!(changes.contains(&full_path), "{changes}");
     assert!(
